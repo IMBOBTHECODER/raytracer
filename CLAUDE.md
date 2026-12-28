@@ -14,11 +14,17 @@ python render.py models/bugatti.obj --bvh scene.npz
 # Multiple camera views in one pass (BVH built once)
 python render.py models/bugatti.obj --views "5 2 8" "10 3 0"
 
-# Force one backend (default: auto = Warp, then Taichi, then CPU)
-python render.py models/bugatti.obj --backend cpu
+# Force one backend (default: auto = Warp, then Taichi, then C++, then Numba)
+python render.py models/bugatti.obj --backend cpp
+
+# Compile the C++ modules (again after every change in native/)
+python native/build.py
 
 # Check that all backends draw the same picture
 python tests/compare_backends.py
+
+# Check the C++ BVH and ray search against the Python ones
+python tests/check_native.py models/bugatti.obj
 ```
 
 Output is saved to `img/render.png` and `img/render.npy` (raw HDR float32); change the base path with `--output`.
@@ -48,29 +54,37 @@ Taichi has no wheels for Python 3.14+. FBX/GLB need the native Assimp library as
 | `raytracer/backends/base.py` | `Backend` base class — shared settings, sample tables, render loop |
 | `raytracer/backends/warp_gpu.py` | Warp backend (NVIDIA), uses `wp.Mesh` for the BVH |
 | `raytracer/backends/taichi_gpu.py` | Taichi backend (any GPU) |
+| `raytracer/backends/cpp_cpu.py` | C++ backend (CPU) — only passes data to `native/tracer.cpp` |
 | `raytracer/backends/numba_cpu.py` | Numba backend (CPU) |
+| `raytracer/native.py` | Loads the compiled library with `ctypes`; `NativeUnavailable` if it can't be used |
+| `native/build.py` | Compiles `native/*.cpp` into `native/build/` (ignored by git) |
+| `native/bvh.cpp` | C++ version of `bvh.py` |
+| `native/tracer.cpp` | C++ tracing code, 8-wide BVH with AVX2 |
+| `native/common.h` | Thread pool and error handling |
+| `tests/check_native.py` | Compares the C++ BVH and ray search with the Python ones |
 | `tests/compare_backends.py` | Renders one scene on every backend and compares the images |
 | `raytracer/postprocess.py` | Tone map, bloom, file output |
 | `assets/background.hdr` | HDR environment map (not used yet) |
 | `web/dashboard.html` | Static dashboard mock-up (not wired up) |
-| `legacy/cpu_renderer_v1.py` | Original standalone CPU renderer, reference only |
 
 ## Architecture
 
 ### Backends
 
-`Renderer("auto")` tries `warp` → `taichi` → `cpu`. It moves on if a backend is missing, raises, or returns over 1% NaN/inf pixels. Backend modules are imported lazily so a missing dependency only disables its own backend.
+`Renderer("auto")` tries `warp` → `taichi` → `cpp` → `numba`; `cpu` means `cpp` → `numba`. It moves on if a backend is missing, raises, or returns over 1% NaN/inf pixels. Backend modules are imported lazily so a missing dependency only disables its own backend.
 
 Each module defines `BackendImpl(Backend)` with `check()` (raise `BackendUnavailable` if there is no hardware), `setup()`, `begin(camera)`, `step(i)`, `image()` and `close()`. `Backend` supplies the settings, light counts, `sobol_table`, `pixel_seeds` and the `render()` loop. To add a backend, write the module and add it to `BACKENDS` and `CHOICES`.
 
-**The tracing code exists three times and must stay in step**: same sample dimensions, constants and order of operations. After changing one, port it and run `tests/compare_backends.py`; without an NVIDIA card it runs the Warp code on the CPU.
+**The tracing code exists four times and must stay in step** (three Python backends and `native/tracer.cpp`): same sample dimensions, constants and order of operations. After changing one, port it and run `tests/compare_backends.py`; without an NVIDIA card it runs the Warp code on the CPU.
+
+**C++:** one plain library loaded with `ctypes`, so it isn't tied to a Python version. It contains a hash of its source code, so after any edit in `native/` it is refused until you rebuild it. `SCENE_FIELDS`, `COUNTS` and `_Camera` in `cpp_cpu.py` must match the structs in `tracer.cpp`, in the same order. Exported functions must catch every exception (`set_error()`). On Windows, keep `-Wa,-muse-unaligned-vector-move`: without it g++ can produce AVX code that crashes.
 
 Plain Python values a Taichi kernel reads are frozen when it compiles. Values that change between views (the camera) must be kernel arguments.
 
 ### Rendering Pipeline
 
 1. **Scene build** (`scene.build()`) — joins the `Mesh.tris` arrays, builds the SAH BVH via `build_bvh()`, returns NumPy arrays
-2. **Render** — Warp and Taichi: `render_sample()` kernel once per sample over all pixels, kept short to avoid the Windows GPU watchdog. Numba: `render_band()` over 16-row bands with `prange`. Samples come from `sample_pair()` (see Sampling)
+2. **Render** — Warp and Taichi: `render_sample()` kernel once per sample over all pixels, kept short to avoid the Windows GPU watchdog. C++ and Numba: 16-row bands shared between all cores. Samples come from `sample_pair()` (see Sampling)
 3. **`ray_colour()`** — iterative MIS path tracer (loop up to `depth_limit`):
    - `scene_hit()` checks BVH triangles → planes → spheres
    - **NEE** (Next Event Estimation): for diffuse surfaces, samples every emissive sphere, plus one emissive triangle picked at random
@@ -80,6 +94,8 @@ Plain Python values a Taichi kernel reads are frozen when it compiles. Values th
 ### Sampling (`raytracer/sampling.py`)
 
 Every random choice takes a 2D point from `sample_pair(sample, pair, pixel_seed)`; the `PAIR_*` constants number the choices. The function exists in each backend with identical bit operations: it shuffles the sample order, then Owen-scrambles both values, using a hash of the pixel seed and the pair. The scramble only works on **bit-reversed** numbers, so `sobol_table()` stores them reversed and `to_unit()` reverses them back. Never use one pair for two different choices: that links them and biases the picture.
+
+**Russian roulette:** a path whose throughput falls below `ROULETTE_BELOW` (0.1) goes on with probability `throughput / ROULETTE_BELOW` and is divided by it. It uses the second number of `PAIR_MATERIAL`. Don't switch to the textbook version (survival = throughput): it was measured, and it adds as much grain as it saves time, because Sobol samples already have so little. The constant is in `sampling.py` and again in `native/tracer.cpp`.
 
 ### MIS Implementation
 
@@ -130,7 +146,9 @@ A scene is a dict of NumPy arrays. Taichi uploads them to fields of the same nam
 
 `build_bvh()` builds one binary tree with the **SAH** (Surface Area Heuristic): it tries every split position on all 3 axes and takes the one minimising `area_left * count_left + area_right * count_right`. All boxes on a tree level are split together in NumPy, so there are no worker processes. A box with at most `MAX_LEAF` triangles becomes a leaf when splitting would not pay off (`TRAVERSE_COST`). Below `MAX_SAH_DEPTH` it halves instead, so depth fits the 64-entry ray stack in the backends.
 
-`scene.build()` stores the triangles in leaf order, so `bvh_tri_indices` is just `0..n-1`. Taichi and Numba traverse this tree; Warp builds its own SAH tree from the same triangles.
+`scene.build()` stores the triangles in leaf order, so `bvh_tri_indices` is just `0..n-1`. Taichi and Numba traverse this tree; C++ merges it into one with 8 children per box (`WideBuilder`); Warp builds its own SAH tree from the same triangles.
+
+`build_bvh()` runs `native/bvh.cpp` if it is compiled, otherwise `build_bvh_python()`. Both must give equally good trees.
 
 ### Camera
 

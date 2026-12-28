@@ -7,8 +7,12 @@ box grows with the box's surface area, so a split costs
 
 and we take the cheapest one. Every split position on every axis is tried. To keep that
 fast in NumPy, all boxes on one level of the tree are split together.
+
+native/bvh.cpp is the same thing in C++ and is used when it is compiled. Change both together.
 """
 import numpy as np
+
+from . import native
 
 MAX_LEAF      = 8      # most triangles in a leaf
 TRAVERSE_COST = 2.0    # cost of visiting a box, relative to testing one triangle
@@ -43,6 +47,15 @@ def _split_costs(lo, hi, seg, start, end):
 
 
 def build_bvh(v0, v1, v2):
+    """Build the tree in C++ if possible, otherwise in NumPy."""
+    try:
+        return native.build_bvh(v0, v1, v2)
+    except native.NativeUnavailable as reason:
+        print(f"[Build] Using the slower Python builder: C++ {reason}")
+        return build_bvh_python(v0, v1, v2)
+
+
+def build_bvh_python(v0, v1, v2):
     """Build the tree. Returns arrays ready for the backends:
       bbox_min, bbox_max : (N, 3) float32
       left, right        : (N,)   int32  child nodes, -1 for leaves

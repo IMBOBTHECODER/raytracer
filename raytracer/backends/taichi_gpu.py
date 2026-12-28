@@ -1,6 +1,6 @@
 """Taichi backend: runs on most GPUs (Vulkan, CUDA, Metal).
 
-warp_gpu.py and numba_cpu.py hold the same algorithm. Change all three together,
+warp_gpu.py, numba_cpu.py and native/tracer.cpp hold the same algorithm. Change all four together,
 then run tests/compare_backends.py.
 """
 import numpy as np
@@ -8,7 +8,7 @@ import taichi as ti
 import taichi.math as tm
 
 from ..sampling import (PAIR_BOUNCE_BASE, PAIR_LENS, PAIR_LIGHT, PAIR_MATERIAL, PAIR_PIXEL,
-                        PAIR_SCATTER, PAIRS_PER_BOUNCE)
+                        PAIR_SCATTER, PAIRS_PER_BOUNCE, ROULETTE_BELOW)
 from ..scene import TEX_SIZE
 from .base import Backend, BackendUnavailable
 
@@ -542,7 +542,7 @@ def ray_colour(ray_o, ray_d, sample_idx: ti.i32, pixel_seed: ti.u32):
                         colour  += throughput * w * diffuse_brdf * cos_s * lem / lpdf
 
         # ── BRDF scatter ──────────────────────────────────────────────────────
-        r_mat, _ = sample_pair(sample_idx, base + PAIR_MATERIAL, pixel_seed)
+        r_mat, r_stop = sample_pair(sample_idx, base + PAIR_MATERIAL, pixel_seed)
         su1, su2 = sample_pair(sample_idx, base + PAIR_SCATTER, pixel_seed)
 
         scatter_dir, attenuation, brdf_pdf, did_scatter = scatter(
@@ -555,6 +555,11 @@ def ray_colour(ray_o, ray_d, sample_idx: ti.i32, pixel_seed: ti.u32):
             break
 
         throughput *= attenuation
+        keep = throughput.max() / ROULETTE_BELOW  # Russian roulette, see sampling.py
+        if keep < 1.0:
+            if r_stop >= keep:
+                break
+            throughput /= keep
         prev_hit_point = hit_point
         prev_specular  = mat_metalness >= 0.5 or mat_trans >= 0.5
         prev_brdf_pdf  = brdf_pdf

@@ -1,6 +1,6 @@
 """Warp backend: for NVIDIA GPUs, using Warp's built-in ray-mesh BVH.
 
-taichi_gpu.py and numba_cpu.py hold the same algorithm. Change all three together,
+taichi_gpu.py, numba_cpu.py and native/tracer.cpp hold the same algorithm. Change all four together,
 then run tests/compare_backends.py.
 
 Warp notes: types are strict (no int/float mixing), and a variable that changes inside
@@ -10,7 +10,7 @@ import numpy as np
 import warp as wp
 
 from ..sampling import (PAIR_BOUNCE_BASE, PAIR_LENS, PAIR_LIGHT, PAIR_MATERIAL, PAIR_PIXEL,
-                        PAIR_SCATTER, PAIRS_PER_BOUNCE)
+                        PAIR_SCATTER, PAIRS_PER_BOUNCE, ROULETTE_BELOW)
 from ..scene import TEX_SIZE
 from .base import Backend, BackendUnavailable
 
@@ -510,6 +510,11 @@ def ray_colour(sc: Scene, table: wp.array2d(dtype=wp.uint32), origin: wp.vec3, d
             return colour
 
         throughput = wp.cw_mul(throughput, sf.colour)
+        keep = wp.max(throughput) / ROULETTE_BELOW  # Russian roulette, see sampling.py
+        if keep < 1.0:
+            if r_mat[1] >= keep:
+                return colour
+            throughput = throughput / keep
         prev_point = point
         prev_pdf = out.pdf
         prev_specular = specular

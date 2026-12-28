@@ -1,6 +1,6 @@
 """Picks a rendering backend and switches to the next one if it fails.
 
-Order for "auto": Warp (NVIDIA GPUs), Taichi (other GPUs), Numba (CPU).
+Order for "auto": Warp (NVIDIA GPUs), Taichi (other GPUs), C++ (CPU), Numba (CPU).
 """
 import ctypes
 import importlib
@@ -18,11 +18,13 @@ from .base import BackendUnavailable
 BACKENDS = {
     "warp":   ("warp_gpu",   "Warp (NVIDIA GPU)", "warp-lang"),
     "taichi": ("taichi_gpu", "Taichi (GPU)",      "taichi"),
-    "cpu":    ("numba_cpu",  "Numba (CPU)",       "numba"),
+    "cpp":    ("cpp_cpu",    "C++ (CPU)",         None),
+    "numba":  ("numba_cpu",  "Numba (CPU)",       "numba"),
 }
 CHOICES = {
-    "auto": ["warp", "taichi", "cpu"],
+    "auto": ["warp", "taichi", "cpp", "numba"],
     "gpu":  ["warp", "taichi"],
+    "cpu":  ["cpp", "numba"],
     **{name: [name] for name in BACKENDS},
 }
 MAX_BAD_PIXELS = 0.01  # treat a render as failed above this share of NaN/inf pixels

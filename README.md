@@ -11,8 +11,9 @@ your GPU. If the GPU isn't available, it switches to the CPU and gives you the s
 
 ## Features
 
-- **Runs on what you have:** [Warp](https://github.com/NVIDIA/warp) on NVIDIA GPUs, [Taichi](https://www.taichi-lang.org/) on other GPUs, [Numba](https://numba.pydata.org/) on the CPU, chosen automatically
+- **Runs on what you have:** [Warp](https://github.com/NVIDIA/warp) on NVIDIA GPUs, [Taichi](https://www.taichi-lang.org/) on other GPUs, C++ or [Numba](https://numba.pydata.org/) on the CPU, chosen automatically
 - **Path tracing** with direct light sampling and multiple importance sampling
+- **Russian roulette:** stops paths early once they carry almost no light
 - **Materials:** matte, metal, glass and glowing surfaces, plus image textures
 - **Models:** OBJ, FBX, GLB/glTF and Blender files
 - **Fast ray search:** a BVH built with the Surface Area Heuristic (SAH)
@@ -29,6 +30,17 @@ pip install -r requirements.txt
 # NVIDIA graphics card? Add this too:
 pip install warp-lang
 ```
+
+**Faster CPU rendering (recommended):** compile the C++ modules once. This also builds the ray
+search tree much faster for the other backends.
+
+```bash
+python native/build.py
+```
+
+It needs g++ (on Windows from [MSYS2](https://www.msys2.org)) or clang++, and a CPU with AVX2, which
+most Intel and AMD CPUs since about 2015 have. Without it everything still works, only slower. Run it
+again after changing or updating the code in `native/`; until then the Python version is used.
 
 **Python version:** Taichi has no build for Python 3.14+ yet, so the install skips it there.
 On those versions you need an NVIDIA card (Warp) to render on the GPU; otherwise you get the CPU.
@@ -66,7 +78,7 @@ With `--views` the files are numbered: `render_001.png`, `render_002.png` and so
 
 | Option | Default | What it does |
 |---|---|---|
-| `--backend NAME` | `auto` | `auto`, `gpu` (Warp or Taichi), `warp`, `taichi` or `cpu` |
+| `--backend NAME` | `auto` | `auto`, `gpu` (Warp or Taichi), `cpu` (C++ or Numba), or one of `warp`, `taichi`, `cpp`, `numba` |
 | `--samples N` | 128 | Rays per pixel. Higher is cleaner but slower; powers of 2 (16, 64, 128) spread best |
 | `--lookfrom X Y Z` | from config | Camera position |
 | `--lookat X Y Z` | from config | Point the camera looks at |
@@ -91,7 +103,8 @@ With `--backend auto`, these are tried in order:
 
 1. **Warp**, if there is an NVIDIA card
 2. **Taichi**, on any other GPU
-3. **Numba**, on the CPU
+3. **C++**, on the CPU, if it has been compiled
+4. **Numba**, on the CPU
 
 The next one takes over if a backend:
 
@@ -107,10 +120,10 @@ backend. The reason is always printed:
 [Backend] Using Taichi (GPU)
 ```
 
-Naming one backend, such as `--backend cpu`, turns the fallback off, so a failure stops with an error.
+Naming one backend, such as `--backend cpp`, turns the fallback off, so a failure stops with an error.
 If a graphics driver crash kills Python itself, nothing can take over; rerun with `--backend cpu`.
 
-The first render on any backend spends extra time compiling, often 20–60 seconds.
+The first render on any backend except C++ spends extra time compiling, often 20–60 seconds.
 
 ## Project layout
 
@@ -123,6 +136,7 @@ raytracer/
   bvh.py               Builds the tree that lets rays skip most triangles
   scene.py             Turns the world into arrays; saves and loads the cache
   camera.py            Camera setup
+  native.py            Loads the compiled C++ modules
   sampling.py          Evenly spread (Sobol) random samples
   postprocess.py       Tone mapping, bloom and saving
   backends/
@@ -130,17 +144,22 @@ raytracer/
     base.py            What all backends share
     warp_gpu.py        NVIDIA GPUs
     taichi_gpu.py      Other GPUs
-    numba_cpu.py       CPU
+    cpp_cpu.py         CPU, passes the scene to the C++ code
+    numba_cpu.py       CPU, when the C++ code isn't compiled
+native/                C++ modules
+  build.py             Compiles them
+  bvh.cpp              Same job as raytracer/bvh.py
+  tracer.cpp           The CPU renderer
 CHANGELOG.md           What changed, with measurements
 tests/                 Checks that all backends draw the same picture
 assets/                Environment map (not used yet)
 web/                   Dashboard mock-up (not connected yet)
-legacy/                The original CPU renderer, kept for reference
 img/, hdr/             Renders
 ```
 
-The three backends contain the same algorithm, written for different hardware. If you change the
-tracing code in one, change the others and run `python tests/compare_backends.py`.
+The tracing code exists four times, written for different hardware: `warp_gpu.py`, `taichi_gpu.py`,
+`numba_cpu.py` and `native/tracer.cpp`. If you change one, change the others and run
+`python tests/compare_backends.py`. After changing C++ code, also run `python tests/check_native.py`.
 
 ## Known issues
 

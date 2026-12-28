@@ -8,7 +8,8 @@ so the picture gets clean with fewer samples. Every random choice along a path t
   PAIR_BOUNCE_BASE + bounce * PAIRS_PER_BOUNCE + one of
       PAIR_SCATTER                      new direction
       PAIR_LIGHT                        light triangle, and the point on the light
-      PAIR_MATERIAL                     glass, metal or matte (uses only the first number)
+      PAIR_MATERIAL                     first number: glass, metal or matte;
+                                        second number: Russian roulette
 
 sample_pair() in each backend looks the point up in sobol_table(). For every pixel and pair
 it shuffles the order of the points and Owen-scrambles their positions (Burley 2020,
@@ -28,6 +29,11 @@ PAIRS_PER_BOUNCE = 3
 PAIR_SCATTER     = 0   # offsets within a bounce
 PAIR_LIGHT       = 1
 PAIR_MATERIAL    = 2
+
+# Russian roulette: a path that carries less light than this may stop early. It goes on with a
+# chance of (light / ROULETTE_BELOW) and is brightened to match, so the average stays right.
+# Higher is faster but grainier; 0.1 adds almost no grain.
+ROULETTE_BELOW = 0.1
 
 
 def sobol_table(spp: int) -> np.ndarray:

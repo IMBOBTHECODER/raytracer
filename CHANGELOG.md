@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+### Added: Russian roulette (2026-12-28)
+
+Paths that carry less than 10% of their light may now stop early. Those that go on are brightened
+to match, so the picture keeps the same brightness. All four backends do this.
+
+| Render time, before → after | C++ | Numba | Taichi (Iris Xe) | Warp (on the CPU) |
+|---|---|---|---|---|
+| Dark closed room | **1.6× faster** | 1.7× | 1.5× | 1.8× |
+| Light closed room | 1.1× | 1.2× | 1.1× | 1.2× |
+| Test scene (open) | about 5% slower | same | 1.2× | 1.1× |
+| Car (open) | same | same | 1.1× | not measured |
+
+- Grain is up by at most 2% (dark room, 128 samples), and by 0.2% or less elsewhere.
+- Differences under about 10% are within the measuring noise. In C++, the small loss in the test scene
+  comes from the compiler arranging the code differently: it stays with roulette turned off.
+- The textbook version, which stops paths much sooner, was tried first and dropped. It was up to 3.5×
+  faster but added at least as much grain as it saved time.
+
+**Checked:** all four backends agree on the test scene and the dark room. Not yet run on an NVIDIA card.
+
+### Added: C++ modules (2026-12-28)
+
+CPU rendering and the ray search tree (BVH) now run in C++. Compile once with
+`python native/build.py`. Without that, the Python versions run as before.
+
+| Car, 178,224 triangles, i5-13500H | Before | After |
+|---|---|---|
+| Whole run, 1024×1024 at 128 samples | 58.3 s | **6.9 s** (8.4× faster) |
+| Render, 16 samples | 5.69 s | 1.13 s (5.0×) |
+| Building the tree | about 3–4 s | 0.07 s |
+| Ray search alone | 67 ms | 17 ms (3.9×) |
+
+- The speed comes mainly from testing 8 boxes or 8 triangles at once (AVX2), visiting the nearest
+  box first, and stopping shadow rays at the first thing they hit.
+- New backend `cpp`. `auto` tries Warp, Taichi, C++, then Numba. `--backend cpu` now means C++, then
+  Numba; use `--backend numba` for Numba only.
+- GPU renders are not faster, but with Taichi the model is ready sooner.
+
+**Checked:** all four backends draw the same picture; at least 99.99% of rays hit the same thing as
+in Numba; the trees are equally good; clear glass in even light is invisible; no memory or thread
+errors found by the compiler's checkers. Compiles on Windows (g++) and Linux (g++, clang++). Not tried
+on macOS.
+
 ### Fixed: solid glass (2026-12-28)
 
 - Light leaving glass now bends back out. Before, it bent as if it were entering a second time.

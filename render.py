@@ -6,7 +6,7 @@ import numpy as np
 
 from raytracer import mesh, objects
 from raytracer import scene as scene_io
-from raytracer.backends import Renderer
+from raytracer.backends import CHOICES, Renderer
 from raytracer.config import Config
 
 
@@ -41,10 +41,11 @@ if __name__ == "__main__":
                         metavar="PATH",
                         help="Path to a .npz scene cache. If the file exists, skip BVH "
                              "build and load directly. If it doesn't exist, build and save it.")
-    parser.add_argument("--backend",   choices=["auto", "gpu", "warp", "taichi", "cpu"],
+    parser.add_argument("--backend",   choices=list(CHOICES),
                         default="auto",
                         help="auto (default): Warp on NVIDIA cards, Taichi on other GPUs, "
-                             "then the CPU. gpu: Warp or Taichi. Others use only that one")
+                             "then the CPU. gpu: Warp or Taichi. cpu: C++, then Numba. "
+                             "Others use only that one")
     args = parser.parse_args()
 
     if args.samples is not None:

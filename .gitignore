@@ -1,4 +1,5 @@
 models/
+native/build/
 __pycache__/
 
 .claude/

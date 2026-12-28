@@ -1,6 +1,6 @@
 """Numba backend: runs on any CPU, using every core.
 
-warp_gpu.py and taichi_gpu.py hold the same algorithm. Change all three together,
+warp_gpu.py, taichi_gpu.py and native/tracer.cpp hold the same algorithm. Change all four together,
 then run tests/compare_backends.py. Vectors are plain
 (x, y, z) tuples because small NumPy arrays are slow to allocate inside a kernel.
 """
@@ -13,7 +13,7 @@ from numba import njit, prange
 
 from ..camera import Camera
 from ..sampling import (PAIR_BOUNCE_BASE, PAIR_LENS, PAIR_LIGHT, PAIR_MATERIAL, PAIR_PIXEL,
-                        PAIR_SCATTER, PAIRS_PER_BOUNCE)
+                        PAIR_SCATTER, PAIRS_PER_BOUNCE, ROULETTE_BELOW)
 from ..scene import TEX_SIZE
 from .base import Backend
 
@@ -473,13 +473,18 @@ def ray_colour(sc, table, ray_o, ray_d, s, seed, depth_limit, stack):
             light = direct_light(sc, point, normal, mat_colour, lu1, lu2, stack)
             colour = add(colour, mul(throughput, light))
 
-        r_mat, _ = sample_pair(table, s, base + PAIR_MATERIAL, seed)
+        r_mat, r_stop = sample_pair(table, s, base + PAIR_MATERIAL, seed)
         su1, su2 = sample_pair(table, s, base + PAIR_SCATTER, seed)
         out, pdf, did_scatter = scatter(rough, metal, trans, ray_d, normal,
                                         glass_eta(sc, hit_type, i, point, ray_d), r_mat, su1, su2)
         if not did_scatter:
             break
         throughput = mul(throughput, mat_colour)
+        keep = max(throughput) / ROULETTE_BELOW  # Russian roulette, see sampling.py
+        if keep < 1.0:
+            if r_stop >= keep:
+                break
+            throughput = scale(throughput, 1.0 / keep)
         prev_point, prev_pdf, prev_specular = point, pdf, specular
         ray_o, ray_d = point, normalize(out)
     return colour
