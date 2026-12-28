@@ -52,9 +52,10 @@ def _progress(label):
 class Renderer:
     """Renders views of one scene with the first backend in CHOICES[backend] that works."""
 
-    def __init__(self, scene, backend="auto"):
+    def __init__(self, scene, backend="auto", prefer=None):
+        """prefer: backend to try first, if it is one of the choices."""
         self.scene = scene
-        self._queue = list(CHOICES[backend])
+        self._queue = sorted(CHOICES[backend], key=lambda name: name != prefer)
         self._errors = []
         self._backend = None
         self.name = None
@@ -86,6 +87,18 @@ class Renderer:
             except Exception as error:
                 self._fail(error)
         raise RuntimeError("No rendering backend worked:\n  " + "\n  ".join(self._errors))
+
+    def start(self):
+        """Start a backend, for callers that drive it themselves. Returns the Backend."""
+        if self._backend is None:
+            self._start_next()
+        return self._backend
+
+    def close(self):
+        """Release the backend's memory."""
+        if self._backend is not None:
+            self._backend.close()
+            self._backend = None
 
     def _skip(self, reason):
         self._errors.append(f"{self.label}: {reason}")

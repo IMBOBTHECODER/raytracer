@@ -94,7 +94,7 @@ def render_views(name, scene):
     module, label, _ = BACKENDS[name]
     impl = importlib.import_module(f"raytracer.backends.{module}").BackendImpl
     if name == "warp" and not _has_nvidia_driver():
-        impl.device = "cpu"
+        impl.devices = ["cpu", "cpu"]  # twice, to check that samples are split correctly
         label = "Warp (on the CPU)"
     backend = impl(scene)
     images = []

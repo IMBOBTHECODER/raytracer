@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added: several models and a preview window (2026-12-28)
+
+- `preview.py` opens a live window to place, turn and resize models and to find the camera position.
+  It saves a layout file, which `render.py` renders on any computer.
+- `render.py` has new options: `--add` for more models, `--rotate`, and `--models` for layout files.
+- Solid glass is now recognised per model, so one inside-out model no longer affects the others.
+- The preview shows about 30 frames per second for the test car on an i5-13500H, and 14 in a closed room.
+
+### Changed: several GPUs (2026-12-28)
+
+Warp now uses every NVIDIA GPU. Each renders different samples, and the results are added up.
+
+### Added: `--resolution` (2026-12-28)
+
+`--resolution 1280 720` sets the image size. Before, it could only be changed in `config.py`.
+The default is now 4K (3840×2160), which takes about 4 times as long as 1920×1080.
+
 ### Added: Russian roulette (2026-12-28)
 
 Paths that carry less than 10% of their light may now stop early. Those that go on are brightened

@@ -9,7 +9,7 @@ from .bvh import build_bvh
 from .objects import Plane, Sphere
 
 TEX_SIZE = 1024
-INT_FIELDS = {"tri_has_smooth", "tri_tex_id", "tri_emis_tex_id"}
+INT_FIELDS = {"tri_has_smooth", "tri_tex_id", "tri_emis_tex_id", "tri_glass_side"}
 MATERIALS = {None: 0, "metal": 1, "glass": 2, "emissive": 3, "absorbing": 4}
 
 
@@ -23,17 +23,18 @@ def _add_tri_lights(scene):
     print(f"[Build] {len(scene['tri_light_idx'])} emissive triangle(s) registered for area-light NEE")
 
 
-def _add_glass_sides(scene):
+def _glass_sides(tris):
     """Work out where the inside of the glass is, so light bends the right way when it leaves.
 
     tri_glass_side: 1 = part of a solid, normal points out; -1 = the same, normal points in;
     0 = a single sheet (such as a car window), which has no inside. Unused for other materials.
+    Done per model, because one can be wound inside out while another isn't.
     """
-    side = scene["tri_glass_side"] = np.zeros(len(scene["tri_v0"]), dtype=np.int32)
-    glass = np.where(scene["tri_transmission"] > 0)[0]
+    side = np.zeros(len(tris["tri_v0"]), dtype=np.int32)
+    glass = np.where(np.asarray(tris["tri_transmission"]) > 0)[0]
     if len(glass) == 0:
-        return
-    corners = np.stack([scene[f"tri_v{k}"][glass] for k in range(3)], axis=1).astype(np.float64)
+        return side
+    corners = np.stack([np.asarray(tris[f"tri_v{k}"])[glass] for k in range(3)], axis=1).astype(np.float64)
     low = corners.min(axis=(0, 1))
     size = max((corners.max(axis=(0, 1)) - low).max(), 1e-12)
 
@@ -62,6 +63,7 @@ def _add_glass_sides(scene):
     inside_out = np.einsum("ij,ij->", a, np.cross(b, c)) < 0
     side[glass[solid]] = -1 if inside_out else 1
     print(f"[Build] Glass: {solid.sum():,} triangle(s) in solids, {(~solid).sum():,} in single sheets")
+    return side
 
 
 def _planes_and_spheres(world):
@@ -96,21 +98,31 @@ def _planes_and_spheres(world):
     return out
 
 
-def build(world):
-    """Collect every triangle, build the BVH and return the scene arrays."""
+def build(world, atlas=None):
+    """Collect every triangle, build the BVH and return the scene arrays.
+
+    atlas: the texture atlas of an earlier build with the same models in the same order, to save time.
+    """
     meshes = [obj for obj in world.objects if hasattr(obj, "tris")]
     if not meshes:
         raise ValueError("The scene needs at least one mesh")
 
     # ── Join the meshes; each one's texture ids move up past the earlier textures ──
     textures = []
+    first_texture = {}  # a model used twice needs its textures only once
     parts = []
     for obj in meshes:
         tris = dict(obj.tris)
+        source = getattr(obj, "mesh", obj)  # a Placed model keeps the result on its Mesh: moving doesn't change it
+        if not hasattr(source, "glass_side"):
+            source.glass_side = _glass_sides(source.tris)
+        tris["tri_glass_side"] = source.glass_side
+        if id(obj.textures) not in first_texture:
+            first_texture[id(obj.textures)] = len(textures)
+            textures.extend(obj.textures)
         for name in ("tri_tex_id", "tri_emis_tex_id"):
-            tris[name] = np.where(tris[name] >= 0, tris[name] + len(textures), -1)
+            tris[name] = np.where(tris[name] >= 0, tris[name] + first_texture[id(obj.textures)], -1)
         parts.append(tris)
-        textures.extend(obj.textures)
     scene = {}
     for name in parts[0]:
         dtype = np.int32 if name in INT_FIELDS else np.float32
@@ -128,14 +140,14 @@ def build(world):
     print(f"[Build] BVH: {len(nodes[0]):,} nodes")
 
     # ── Texture atlas ────────────────────────────────────────────────────────
-    atlas = np.zeros((max(len(textures), 1), TEX_SIZE, TEX_SIZE, 3), dtype=np.float32)
-    for k, img in enumerate(textures):
-        atlas[k] = cv2.resize(img, (TEX_SIZE, TEX_SIZE), interpolation=cv2.INTER_LINEAR)
+    if atlas is None:
+        atlas = np.zeros((max(len(textures), 1), TEX_SIZE, TEX_SIZE, 3), dtype=np.float32)
+        for k, img in enumerate(textures):
+            atlas[k] = cv2.resize(img, (TEX_SIZE, TEX_SIZE), interpolation=cv2.INTER_LINEAR)
     scene.update(n_textures=np.array(len(textures)), tex_atlas=atlas)
 
     scene.update(_planes_and_spheres(world))
     _add_tri_lights(scene)
-    _add_glass_sides(scene)
     print(f"[Build] {int(scene['n_planes'])} plane(s), {int(scene['n_spheres'])} sphere(s).")
     return scene
 
@@ -143,7 +155,7 @@ def build(world):
 def save(scene, path):
     """Save the scene to a compressed .npz cache."""
     print(f"[Scene] Saving to {path}...")
-    np.savez_compressed(path, **{k: v for k, v in scene.items() if k not in ("tri_light_idx", "tri_glass_side")})
+    np.savez_compressed(path, **{k: v for k, v in scene.items() if k != "tri_light_idx"})
 
 
 def load(path):
@@ -153,8 +165,9 @@ def load(path):
         scene = {k: data[k] for k in data.files}
     n = len(scene["tri_v0"])
     scene.setdefault("tri_emis_tex_id", np.full(n, -1, dtype=np.int32))  # older caches
+    if "tri_glass_side" not in scene:  # older caches
+        scene["tri_glass_side"] = _glass_sides(scene)
     _add_tri_lights(scene)
-    _add_glass_sides(scene)
     print(f"[Scene] Loaded {n:,} triangles, {len(scene['bvh_left']):,} BVH nodes, "
           f"{int(scene['n_planes'])} plane(s), {int(scene['n_spheres'])} sphere(s).")
     return scene

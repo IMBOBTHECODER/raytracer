@@ -4,7 +4,7 @@ import os
 import time
 import numpy as np
 
-from raytracer import mesh, objects
+from raytracer import layout, objects
 from raytracer import scene as scene_io
 from raytracer.backends import CHOICES, Renderer
 from raytracer.config import Config
@@ -12,7 +12,8 @@ from raytracer.config import Config
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("model", help="Path to .obj, .fbx, or .glb file")
+    parser.add_argument("model", help="Model (.obj, .fbx, .glb, .gltf, .blend), or a layout file (.json) "
+                                      "made with preview.py")
     parser.add_argument("--scale",     type=float, default=0.1)
     parser.add_argument("--colour",    type=float, nargs=3, default=[0.192, 0.549, 0.906], metavar=("R", "G", "B"))
     parser.add_argument("--roughness",    type=float, default=1.0,
@@ -22,6 +23,13 @@ if __name__ == "__main__":
     parser.add_argument("--transmission", type=float, default=0.0,
                         help="0-1, 1 = clear glass")
     parser.add_argument("--translate", type=float, nargs=3, default=[0.0, -0.55, -2.0], metavar=("X", "Y", "Z"))
+    parser.add_argument("--rotate",    type=float, nargs=3, default=[0.0, 0.0, 0.0], metavar=("X", "Y", "Z"),
+                        help="Turn the model by these angles in degrees; Y turns it on the spot")
+    parser.add_argument("--add",       nargs="+",  action="append", default=[], metavar="FILE X Y Z [SCALE [TURN]]",
+                        help="Add another model at X Y Z. Can be used several times. "
+                             "SCALE is the same as --scale if left out; TURN is in degrees")
+    parser.add_argument("--models",    type=str,   default=None, metavar="FOLDER",
+                        help="Folder to look in for the models named in a layout file")
     parser.add_argument("--output",    type=str,   default="img/render",
                         help="Base path for output files")
     parser.add_argument("--lookfrom",  type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
@@ -30,6 +38,8 @@ if __name__ == "__main__":
                         help="Camera target")
     parser.add_argument("--samples",   type=int,   default=None,
                         help="Samples per pixel (overrides raytracer/config.py)")
+    parser.add_argument("--resolution", type=int,  nargs=2, default=None, metavar=("WIDTH", "HEIGHT"),
+                        help="Image size in pixels (overrides raytracer/config.py)")
     parser.add_argument("--views",     type=str,   nargs="+", default=None,
                         metavar="\"X Y Z\"",
                         help="Multiple lookfrom positions — renders one image per view, "
@@ -50,8 +60,20 @@ if __name__ == "__main__":
 
     if args.samples is not None:
         Config.antialising_samples = args.samples
+    if args.resolution is not None:
+        if min(args.resolution) < 1:
+            parser.error("--resolution needs two numbers above 0")
+        Config.img_width, Config.img_height = args.resolution
+        Config.aspect_ratio = Config.img_width / Config.img_height
+        Config.viewport_width = Config.viewport_height * Config.aspect_ratio
+
+    if any(len(extra) not in (4, 5, 6) for extra in args.add):
+        parser.error("--add needs FILE X Y Z, then optionally SCALE and TURN")
 
     t_start = time.perf_counter()
+    placed, saved_from, saved_at = [], None, None
+    if args.model.lower().endswith(".json"):
+        placed, saved_from, saved_at = layout.load(args.model, args.models)
 
     if args.bvh and os.path.exists(args.bvh):
         # Fast path — load pre-built scene from disk
@@ -63,16 +85,16 @@ if __name__ == "__main__":
             point=np.array([0.0, -1.0, 0.0]),
             normal=np.array([0.0, 1.0, 0.0]),
         ))
-        world.add_object(mesh.Mesh(
-            args.model,
-            colour=np.array(args.colour),
-            roughness=args.roughness,
-            metalness=args.metalness,
-            transmission=args.transmission,
-            scale=args.scale,
-            translate=np.array(args.translate),
-            ignore_fbx_materials=args.ignore_fbx_materials,
-        ))
+        material = dict(colour=args.colour, roughness=args.roughness, metalness=args.metalness,
+                        transmission=args.transmission, ignore_fbx_materials=args.ignore_fbx_materials)
+        if not placed:
+            placed.append(layout.Placed(args.model, args.scale, args.translate, args.rotate, **material))
+        for file, *numbers in args.add:
+            x, y, z, *rest = map(float, numbers)
+            scale, turn = [*rest, *(args.scale, 0.0)[len(rest):]]
+            placed.append(layout.Placed(file, scale, (x, y, z), (0, turn, 0), **material))
+        for model in placed:
+            world.add_object(model)
         # Key light — front-right, above the car
         # world.add_object(objects.Sphere(
         #     center=np.array([4.0, 5.0, 4.0]),
@@ -96,7 +118,8 @@ if __name__ == "__main__":
     print(f"[Setup] Done in {time.perf_counter() - t_start:.1f}s")
 
     # Build list of (lookfrom, lookat) pairs to render
-    lookat = np.array(args.lookat, dtype=np.float32) if args.lookat is not None else Config.lookat
+    choose = lambda *options: np.array(next(o for o in options if o is not None), dtype=np.float32)
+    lookat = choose(args.lookat, saved_at, Config.lookat)
 
     if args.views:
         camera_list = []
@@ -106,7 +129,7 @@ if __name__ == "__main__":
                 raise ValueError(f"--views entry must be 3 floats, got: {v!r}")
             camera_list.append(np.array(vals, dtype=np.float32))
     else:
-        lookfrom = np.array(args.lookfrom, dtype=np.float32) if args.lookfrom is not None else Config.lookfrom
+        lookfrom = choose(args.lookfrom, saved_from, Config.lookfrom)
         camera_list = [lookfrom]
 
     renderer = Renderer(scene, args.backend)

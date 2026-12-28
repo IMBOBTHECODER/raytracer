@@ -1,5 +1,7 @@
 models/
+3D Models/
 native/build/
+native/assimp/
 __pycache__/
 
 .claude/

@@ -43,6 +43,7 @@ Taichi has no wheels for Python 3.14+. FBX/GLB need the native Assimp library as
 | File | Role |
 |------|------|
 | `render.py` | CLI entrypoint — parses args, builds or loads the scene, renders each view |
+| `preview.py` | Window for arranging objects and the camera; writes a layout file. Drives a `Backend` directly at low resolution and changes `backend.spp` per frame |
 | `raytracer/config.py` | `Config` dataclass — resolution, camera, spp, paths |
 | `raytracer/objects.py` | `Plane`, `Sphere`, `World` scene container |
 | `raytracer/mesh.py` | Mesh loading (OBJ/FBX/GLB/BLEND) into per-triangle arrays (`Mesh.tris`) |
@@ -63,9 +64,9 @@ Taichi has no wheels for Python 3.14+. FBX/GLB need the native Assimp library as
 | `native/common.h` | Thread pool and error handling |
 | `tests/check_native.py` | Compares the C++ BVH and ray search with the Python ones |
 | `tests/compare_backends.py` | Renders one scene on every backend and compares the images |
+| `raytracer/layout.py` | `Placed` (a mesh with its own scale, translate, rotate) and layout files (JSON) |
 | `raytracer/postprocess.py` | Tone map, bloom, file output |
 | `assets/background.hdr` | HDR environment map (not used yet) |
-| `web/dashboard.html` | Static dashboard mock-up (not wired up) |
 
 ## Architecture
 
@@ -76,6 +77,8 @@ Taichi has no wheels for Python 3.14+. FBX/GLB need the native Assimp library as
 Each module defines `BackendImpl(Backend)` with `check()` (raise `BackendUnavailable` if there is no hardware), `setup()`, `begin(camera)`, `step(i)`, `image()` and `close()`. `Backend` supplies the settings, light counts, `sobol_table`, `pixel_seeds` and the `render()` loop. To add a backend, write the module and add it to `BACKENDS` and `CHOICES`.
 
 **The tracing code exists four times and must stay in step** (three Python backends and `native/tracer.cpp`): same sample dimensions, constants and order of operations. After changing one, port it and run `tests/compare_backends.py`; without an NVIDIA card it runs the Warp code on the CPU.
+
+**Several GPUs (Warp only):** `Gpu` holds one device's copy of the scene. `step()` gives the next sample to the first free GPU, so it may return before the sample is done; `image()` waits for all and adds up the framebuffers. `compare_backends.py` runs Warp on two CPU "devices" to check the splitting.
 
 **C++:** one plain library loaded with `ctypes`, so it isn't tied to a Python version. It contains a hash of its source code, so after any edit in `native/` it is refused until you rebuild it. `SCENE_FIELDS`, `COUNTS` and `_Camera` in `cpp_cpu.py` must match the structs in `tracer.cpp`, in the same order. Exported functions must catch every exception (`set_error()`). On Windows, keep `-Wa,-muse-unaligned-vector-move`: without it g++ can produce AVX code that crashes.
 
@@ -131,7 +134,7 @@ Materials are float fields set per face during BVH build:
 
 FBX/GLB materials are read in `mesh._map_material()`. Go through `_properties()`, because pyassimp's own `items()` drops the texture type. Metalness maps are not supported, so parts that use one get `metalness = 0`.
 
-**Glass:** `scene._add_glass_sides()` fills `tri_glass_side`: `1`/`-1` for closed solids (normal points out/in), `0` for single sheets such as car windows, which light passes straight through. It is recomputed on load, not saved in the cache. The shading normal is flipped to face the ray, so it can't tell entering from leaving; use `glass_eta` (Warp: `Surface.glass_eta`), which is based on the unflipped triangle normal.
+**Glass:** `scene._glass_sides()` fills `tri_glass_side`, one model at a time: `1`/`-1` for closed solids (normal points out/in), `0` for single sheets such as car windows, which light passes straight through. It is saved in the cache, and recomputed only for older caches. The shading normal is flipped to face the ray, so it can't tell entering from leaving; use `glass_eta` (Warp: `Surface.glass_eta`), which is based on the unflipped triangle normal.
 
 ### Scene Data Layout (`raytracer/scene.py`)
 

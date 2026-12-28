@@ -3,8 +3,8 @@ from dataclasses import dataclass
 
 @dataclass
 class Config:
-    img_width = 1920
-    img_height = 1080
+    img_width = 3840
+    img_height = 2160
     aspect_ratio = img_width / img_height
 
     lookfrom = np.array([20.0, 8.0, 32.0], dtype=np.float32)  # camera position

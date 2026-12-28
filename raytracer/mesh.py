@@ -1,3 +1,8 @@
+import contextlib
+import os
+import sys
+from pathlib import Path
+
 import numpy as np
 
 
@@ -60,6 +65,38 @@ def _map_material(props):
 
     transmission = 1.0 - number("opacity", 1.0)
     return rgb("diffuse", 1.0), roughness, metalness, transmission, rgb("emissive", 0.0)
+
+
+def _import_pyassimp():
+    """Import pyassimp, which needs the separate Assimp library. On Windows it searches PATH for it."""
+    if sys.platform == "win32":
+        folders = [str(Path(__file__).resolve().parent.parent / "native" / "assimp"),
+                   *(rf"{drive}:\msys64\ucrt64\bin" for drive in "CD")]
+        os.environ["PATH"] = os.pathsep.join([*folders, os.environ.get("PATH", "")])
+    try:
+        import pyassimp
+    except ModuleNotFoundError:
+        raise SystemExit("This model format needs pyassimp. Run: pip install pyassimp") from None
+    except BaseException as error:  # pyassimp's error isn't an Exception, and can't be imported without the library
+        if "library not found" not in str(error):
+            raise
+        raise SystemExit("This model format needs the Assimp library, which pip doesn't install.\n"
+                         "  Windows: put assimp.dll in native/assimp (see README.md)\n"
+                         "  Kaggle, Colab, Ubuntu: apt-get install -y libassimp5\n"
+                         "  macOS: brew install assimp\n"
+                         "Or use an .obj model, which needs nothing extra.") from None
+    return pyassimp
+
+
+@contextlib.contextmanager
+def _open_model(pyassimp, filepath, processing):
+    """pyassimp.load() with a clear message. It only reads the file when the `with` block starts."""
+    try:
+        with pyassimp.load(filepath, processing=processing) as scene:
+            yield scene
+    except pyassimp.errors.AssimpError as error:
+        raise SystemExit(f"Assimp can't read {filepath}: {error}\n"
+                         "It may be damaged, or not a supported format (.obj, .fbx, .glb, .gltf, .blend)") from None
 
 
 class Mesh:
@@ -257,6 +294,9 @@ class Mesh:
 
     @staticmethod
     def _load_file(filepath, scale, translate):
+        if not os.path.isfile(filepath):
+            raise SystemExit(f"Model not found: {filepath}\n"
+                             'If the path has spaces, put quotes around it: "3D Models/car.glb"')
         ext = filepath.rsplit('.', 1)[-1].lower()
         if ext == 'obj':
             vertices, faces, face_normals, normals, normal_faces, uvs, uv_faces, tex_paths = \
@@ -298,7 +338,7 @@ class Mesh:
 
     @staticmethod
     def _load_assimp(filepath, scale, translate):
-        import pyassimp
+        pyassimp = _import_pyassimp()
         import pyassimp.postprocess as pp
         print(f"[Mesh] Reading {filepath} via pyassimp...")
         processing = (
@@ -316,7 +356,7 @@ class Mesh:
         vert_offset = 0
         has_uvs = False
 
-        with pyassimp.load(filepath, processing=processing) as scene:
+        with _open_model(pyassimp, filepath, processing) as scene:
             if not scene.meshes:
                 raise ValueError(f"No meshes found in {filepath}")
 

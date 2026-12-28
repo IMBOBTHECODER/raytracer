@@ -6,6 +6,8 @@ then run tests/compare_backends.py.
 Warp notes: types are strict (no int/float mixing), and a variable that changes inside
 a loop must start as float(...), int(...) or wp.vec3(...) rather than a bare literal.
 """
+import time
+
 import numpy as np
 import warp as wp
 
@@ -21,6 +23,7 @@ PI    = float(np.pi)
 GLASS_IOR = 1.5
 T_MIN = 0.001   # ignore hits closer than this, so a bounce can't hit its own surface
 T_MAX = 1e30
+MAX_POLL_SECONDS = 20
 
 MISS, TRIANGLE, PLANE, SPHERE = -1, 0, 1, 2
 
@@ -543,53 +546,97 @@ def render_sample(framebuffer: wp.array2d(dtype=wp.vec3), sc: Scene, cam: Camera
     framebuffer[j, i] = framebuffer[j, i] + colour
 
 
-class BackendImpl(Backend):
+class Gpu:
+    """One GPU with its own copy of the scene and its own framebuffer."""
 
-    device = None  # set to "cpu" to test without an NVIDIA card (slow)
-
-    def check(self):
-        wp.init()
-        if self.device is None:
-            if wp.get_cuda_device_count() == 0:
-                raise BackendUnavailable("no NVIDIA GPU found")
-            self.device = "cuda:0"
-
-    def setup(self):
+    def __init__(self, backend, device):
+        self.device = wp.get_device(device)
+        self.busy = None  # event that fires when the current sample is done
+        scene = backend.scene
         arrays = Scene()
         for name, spec in Scene.vars.items():
-            if name in self.scene and isinstance(spec.type, wp.array):
-                setattr(arrays, name, wp.array(self.scene[name], dtype=spec.type.dtype, device=self.device))
-        arrays.n_planes = self.n_planes
-        arrays.n_spheres = self.n_spheres
-        arrays.n_tri_lights = self.n_tri_lights
+            if name in scene and isinstance(spec.type, wp.array):
+                setattr(arrays, name, wp.array(scene[name], dtype=spec.type.dtype, device=device))
+        arrays.n_planes = backend.n_planes
+        arrays.n_spheres = backend.n_spheres
+        arrays.n_tri_lights = backend.n_tri_lights
 
         # Three corners per triangle, in order, so Warp's face index is our triangle index
-        corners = np.stack([self.scene[f"tri_v{k}"] for k in range(3)], axis=1).reshape(-1, 3)
-        self.mesh = wp.Mesh(points=wp.array(corners, dtype=wp.vec3, device=self.device),
-                            indices=wp.array(np.arange(len(corners), dtype=np.int32), device=self.device),
+        corners = np.stack([scene[f"tri_v{k}"] for k in range(3)], axis=1).reshape(-1, 3)
+        self.mesh = wp.Mesh(points=wp.array(corners, dtype=wp.vec3, device=device),
+                            indices=wp.array(np.arange(len(corners), dtype=np.int32), device=device),
                             bvh_constructor="sah")
         arrays.mesh = self.mesh.id
 
         self.arrays = arrays
-        self.table = wp.array(self.sobol_table, dtype=wp.uint32, device=self.device)
-        self.seeds = wp.array(self.pixel_seeds, dtype=wp.uint32, device=self.device)
-        self.framebuffer = wp.zeros((self.height, self.width), dtype=wp.vec3, device=self.device)
-        wp.load_module(device=self.device)  # compile now, so problems show up before rendering
+        self.table = wp.array(backend.sobol_table, dtype=wp.uint32, device=device)
+        self.seeds = wp.array(backend.pixel_seeds, dtype=wp.uint32, device=device)
+        self.framebuffer = wp.zeros((backend.height, backend.width), dtype=wp.vec3, device=device)
+        wp.load_module(device=device)  # compile now, so problems show up before rendering
+
+    def start(self, sample, camera, depth_limit):
+        """Send one sample of every pixel to the GPU, without waiting for it."""
+        wp.launch(render_sample, dim=self.framebuffer.shape, device=self.device,
+                  inputs=[self.framebuffer, self.arrays, camera, self.table, self.seeds, sample, depth_limit])
+        if self.device.is_cuda:  # on the CPU, launch() has already done the work
+            self.busy = self.device.stream.record_event(self.busy)
+
+    def is_free(self):
+        return self.busy is None or self.busy.is_complete
+
+    def wait(self):
+        wp.synchronize_device(self.device)
+        self.busy = None
+
+
+class BackendImpl(Backend):
+    """Uses every NVIDIA GPU: each renders different samples, and the results are added up."""
+
+    devices = None  # default: all NVIDIA GPUs. Set to ["cpu"] to test without one (slow)
+
+    def check(self):
+        wp.init()
+        if self.devices is None:
+            self.devices = [device.alias for device in wp.get_cuda_devices()]
+            if not self.devices:
+                raise BackendUnavailable("no NVIDIA GPU found")
+
+    def setup(self):
+        self.gpus = []
+        for device in self.devices:
+            try:
+                self.gpus.append(Gpu(self, device))
+            except Exception as error:  # such as a GPU without enough memory
+                print(f"[Backend] Not using {device}: {error}")
+                failure = error
+        if not self.gpus:
+            raise failure
+        if len(self.gpus) > 1:
+            print(f"[Backend] {len(self.gpus)} GPUs: " + ", ".join(gpu.device.name for gpu in self.gpus))
 
     def begin(self, camera):
         self.camera = Camera()
         for name, value in camera._asdict().items():
             setattr(self.camera, name, value if np.isscalar(value) else wp.vec3(*map(float, value)))
-        self.framebuffer.zero_()
+        for gpu in self.gpus:
+            gpu.framebuffer.zero_()
 
     def step(self, i):
-        wp.launch(render_sample, dim=(self.height, self.width), device=self.device,
-                  inputs=[self.framebuffer, self.arrays, self.camera, self.table, self.seeds,
-                          i, self.depth_limit])
-        wp.synchronize_device(self.device)
+        # The first free GPU takes the sample, so a faster one ends up doing more of them
+        give_up = time.perf_counter() + MAX_POLL_SECONDS
+        while not (free := [gpu for gpu in self.gpus if gpu.is_free()]):
+            time.sleep(0.0002)
+            if time.perf_counter() > give_up:  # a crashed GPU never reports back; wait() raises its error
+                for gpu in self.gpus:
+                    gpu.wait()
+        free[0].start(i, self.camera, self.depth_limit)
+        if len(self.gpus) == 1:
+            self.gpus[0].wait()
 
     def image(self):
-        return self.framebuffer.numpy() / self.spp
+        for gpu in self.gpus:
+            gpu.wait()
+        return sum(gpu.framebuffer.numpy() for gpu in self.gpus) / self.spp
 
     def close(self):
-        self.mesh = self.arrays = self.framebuffer = None
+        self.gpus = []
