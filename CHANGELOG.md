@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added: HDRI backgrounds (2026-12-28)
+
+`--hdri FILE` surrounds the scene with a 360° photo that also lights it, on all four backends.
+`--hdri-rotate` turns it, `--hdri-strength` sets the brightness, and `--no-floor` hides the checkerboard.
+The preview window has keys for all of these and saves them in the layout file.
+
+Light rays are aimed at the bright parts of the photo, such as the sun. In a test with matte and
+metal balls this left 19 bright dots instead of 688 in the same time. The average brightness is within
+0.1% of a slow render without aiming. That test takes about 1.6 times as long as with the plain sky.
+
+### Fixed: half-metal materials were too bright (2026-12-28)
+
+Materials with a metalness between 0 and 0.5 got their full matte light from lamps, plus the metal part.
+A test ball with metalness 0.4 was 5% too bright. Other materials look the same as before.
+
 ### Added: several models and a preview window (2026-12-28)
 
 - `preview.py` opens a live window to place, turn and resize models and to find the camera position.

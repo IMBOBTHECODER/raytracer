@@ -93,6 +93,8 @@ python render.py scene.json --samples 256
 | R | Back to the start | Z X | Turn |
 | Enter | Save and close | C V | Smaller / bigger (with Shift: half / double) |
 | Esc | Close without saving | G | Drop onto whatever is below |
+| [ ] | Turn the HDRI | , . | HDRI darker / brighter |
+| F | Floor on / off | | |
 
 `python preview.py scene.json` opens a saved scene again; add more model files to put them in it.
 
@@ -101,6 +103,19 @@ different folder there, say where: `python render.py scene.json --models /path/t
 
 Without the window, `--add` places more models: `python render.py room.glb --scale 1 --add car.glb 1 0 -2 0.5 90`
 puts the car at 1 0 -2, at half size, turned by 90 degrees.
+
+### Use a photo as the background (HDRI)
+
+```bash
+python render.py models/car.obj --hdri assets/background.hdr
+python render.py models/car.obj --hdri assets/background.hdr --hdri-rotate 120 --no-floor
+```
+
+The 360° photo surrounds the scene, shows up in reflections, and lights everything, with shadows from
+its sun. `preview.py` takes `--hdri` as well and stores it in the layout file.
+
+Use `.hdr` files; [Poly Haven](https://polyhaven.com/hdris) has many free ones. Ordinary photos (`.jpg`,
+`.png`) work too, but their sun is too dim to cast real shadows.
 
 ### Options
 
@@ -117,6 +132,10 @@ puts the car at 1 0 -2, at half size, turned by 90 degrees.
 | `--rotate X Y Z` | 0 0 0 | Turns the model, in degrees. Y turns it on the spot |
 | `--add FILE X Y Z [SCALE [TURN]]` | | Adds another model. Can be used several times |
 | `--models FOLDER` | | Where to find the models named in a layout file |
+| `--hdri FILE` | | 360° photo (`.hdr`) that surrounds and lights the scene |
+| `--hdri-rotate DEGREES` | 0 | Turns the photo, to move the sun |
+| `--hdri-strength S` | 1 | Brightness of the photo |
+| `--floor`, `--no-floor` | on | Shows or hides the checkerboard floor |
 | `--colour R G B` | blue | Model colour (0–1), when it has no materials of its own |
 | `--metalness M` | 0 | 0–1, where 1 is fully metal |
 | `--roughness R` | 1 | 0–1, how blurry metal reflections are |
@@ -128,6 +147,7 @@ puts the car at 1 0 -2, at half size, turned by 90 degrees.
 In a layout file each model has its own size and position, so `--scale` and `--translate` don't change those.
 
 A `--bvh` cache stores the model with its size, position, colour and material. Delete it after changing any of those.
+The HDRI and the floor aren't part of it, so those can be changed freely.
 
 The default resolution, lens, focal length and bounce limit are set in [`raytracer/config.py`](raytracer/config.py).
 
@@ -175,6 +195,7 @@ raytracer/
   bvh.py               Builds the tree that lets rays skip most triangles
   scene.py             Turns the world into arrays; saves and loads the cache
   camera.py            Camera setup
+  environment.py       HDRI backgrounds
   layout.py            Several models in one scene, layout files
   native.py            Loads the compiled C++ modules
   sampling.py          Evenly spread (Sobol) random samples
@@ -192,7 +213,7 @@ native/                C++ modules
   tracer.cpp           The CPU renderer
 CHANGELOG.md           What changed, with measurements
 tests/                 Checks that all backends draw the same picture
-assets/                Environment map (not used yet)
+assets/                An HDRI background
 img/, hdr/             Renders
 ```
 
@@ -204,4 +225,5 @@ The tracing code exists four times, written for different hardware: `warp_gpu.py
 
 - FBX and GLB: only colour and glow textures are used. Parts whose metalness comes from a texture are drawn matte.
 - OBJ and `.blend` models use only their first texture, applied to the whole model. Plain colours from the `.mtl` file are ignored too.
+- Sunlight from an HDRI doesn't shine straight through glass, so car interiors look a bit too dark.
 - Glass with a hole or gap in its surface counts as a thin sheet, so it doesn't bend light.

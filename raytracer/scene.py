@@ -5,6 +5,7 @@ A scene is a dict of arrays. The keys are also the .npz cache format (--bvh).
 import cv2
 import numpy as np
 
+from . import environment
 from .bvh import build_bvh
 from .objects import Plane, Sphere
 
@@ -147,15 +148,17 @@ def build(world, atlas=None):
     scene.update(n_textures=np.array(len(textures)), tex_atlas=atlas)
 
     scene.update(_planes_and_spheres(world))
+    scene.update(environment.none())  # the caller can add an HDRI
     _add_tri_lights(scene)
     print(f"[Build] {int(scene['n_planes'])} plane(s), {int(scene['n_spheres'])} sphere(s).")
     return scene
 
 
 def save(scene, path):
-    """Save the scene to a compressed .npz cache."""
+    """Save the scene to a compressed .npz cache. An HDRI isn't included, so it can be changed freely."""
     print(f"[Scene] Saving to {path}...")
-    np.savez_compressed(path, **{k: v for k, v in scene.items() if k != "tri_light_idx"})
+    np.savez_compressed(path, **{k: v for k, v in scene.items()
+                                 if k != "tri_light_idx" and not k.startswith("env_")})
 
 
 def load(path):
@@ -167,6 +170,7 @@ def load(path):
     scene.setdefault("tri_emis_tex_id", np.full(n, -1, dtype=np.int32))  # older caches
     if "tri_glass_side" not in scene:  # older caches
         scene["tri_glass_side"] = _glass_sides(scene)
+    scene.update(environment.none())
     _add_tri_lights(scene)
     print(f"[Scene] Loaded {n:,} triangles, {len(scene['bvh_left']):,} BVH nodes, "
           f"{int(scene['n_planes'])} plane(s), {int(scene['n_spheres'])} sphere(s).")

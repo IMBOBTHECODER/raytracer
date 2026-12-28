@@ -3,13 +3,14 @@
 A layout file is JSON. render.py and the preview window can write it, or make one by hand:
 
   {"lookfrom": [4, 2, 5], "lookat": [0, 1, 0],
+   "hdri": "sunset.hdr", "hdri_rotate": 90, "hdri_strength": 1, "floor": false,
    "objects": [
      {"file": "room.glb", "scale": 1, "translate": [0, 0, 0], "rotate": [0, 0, 0]},
      {"file": "chair.obj", "scale": 0.5, "translate": [1, 0, -2], "rotate": [0, 90, 0],
       "colour": [0.8, 0.2, 0.1], "roughness": 1, "metalness": 0, "transmission": 0}
    ]}
 
-Only "file" is required. The material values are for models without materials of their own.
+Only "objects" with a "file" each is required. The material values are for models without materials of their own.
 """
 import json
 import os
@@ -20,6 +21,7 @@ import numpy as np
 from .mesh import Mesh
 
 MATERIAL_KEYS = ("colour", "roughness", "metalness", "transmission", "ignore_fbx_materials")
+SETTINGS = ("lookfrom", "lookat", "hdri", "hdri_rotate", "hdri_strength", "floor")
 POINTS, NORMALS = ("tri_v0", "tri_v1", "tri_v2"), ("tri_normal", "tri_n0", "tri_n1", "tri_n2")
 _loaded = {}  # models already read, so using one twice reads it once
 
@@ -94,7 +96,7 @@ class Placed:
 
 
 def _find(file, folder, models):
-    """A model file, looked for in the `models` folder, beside the layout file, then in the current folder."""
+    """A model or HDRI file, looked for in the `models` folder, beside the layout file, then in the current folder."""
     name = Path(file.replace("\\", "/")).name
     places = [folder / file, folder / name, Path(file)]
     if models:
@@ -102,13 +104,14 @@ def _find(file, folder, models):
     for candidate in places:
         if candidate.is_file():
             return candidate
-    raise SystemExit(f"Model not found: {file}. If the models are in another folder, add: --models FOLDER")
+    raise SystemExit(f"File not found: {file}. If the models are in another folder, add: --models FOLDER")
 
 
 def load(path, models=None):
-    """Read a layout file. Returns (objects, lookfrom, lookat); the last two can be None.
+    """Read a layout file. Returns (objects, settings). settings has every name in SETTINGS;
+    those that aren't in the file are None.
 
-    models: a folder to look for the models in first.
+    models: a folder to look for the models and the HDRI in first.
     """
     path = Path(path)
     try:
@@ -126,27 +129,41 @@ def load(path, models=None):
             objects.append(Placed(_find(entry.pop("file"), path.parent, models), **entry))
         if not objects:
             raise ValueError("it lists no objects")
+        settings = {name: data.get(name) for name in SETTINGS}
+        if settings["hdri"]:
+            settings["hdri"] = str(_find(settings["hdri"], path.parent, models))
     except FileNotFoundError:
         raise SystemExit(f"Layout file not found: {path}")
     except (ValueError, TypeError, KeyError) as error:
         reason = f"{error} is missing" if isinstance(error, KeyError) else error
         raise SystemExit(f"Can't read the layout file {path}: {reason}")
-    return objects, data.get("lookfrom"), data.get("lookat")
+    return objects, settings
 
 
-def save(path, objects, lookfrom, lookat):
-    """Write a layout file. Model paths are stored relative to it, so the folder can be moved."""
+def save(path, objects, **settings):
+    """Write a layout file. settings: any of SETTINGS. File paths are stored relative to it, so
+    the folder can be moved."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     numbers = lambda values: [round(float(x), 5) for x in values]
+
+    def relative(file):
+        try:
+            file = os.path.relpath(file, path.parent)
+        except ValueError:  # on another drive
+            file = os.path.abspath(file)
+        return file.replace("\\", "/")
+
     entries = []
     for obj in objects:
-        try:
-            file = os.path.relpath(obj.path, path.parent)
-        except ValueError:  # on another drive
-            file = os.path.abspath(obj.path)
-        entries.append(dict(file=file.replace("\\", "/"), scale=float(f"{obj.scale:.6g}"),
+        entries.append(dict(file=relative(obj.path), scale=float(f"{obj.scale:.6g}"),
                             translate=numbers(obj.translate), rotate=numbers(obj.rotate), **obj.material))
-    data = dict(lookfrom=numbers(lookfrom), lookat=numbers(lookat), objects=entries)
+    data = {name: settings[name] for name in SETTINGS if settings.get(name) is not None}
+    for name in ("lookfrom", "lookat"):
+        if name in data:
+            data[name] = numbers(data[name])
+    if "hdri" in data:
+        data["hdri"] = relative(data["hdri"])
+    data["objects"] = entries
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(f"[Layout] Saved {path}")

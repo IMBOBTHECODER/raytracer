@@ -28,8 +28,10 @@ SCENE_FIELDS = [
     ("sphere_center", F), ("sphere_radius", F), ("sphere_colour", F), ("sphere_material", I),
     ("sphere_metal_fuzz", F), ("sphere_emission", F),
     ("tex_atlas", F),
+    ("env_map", F), ("env_light", F), ("env_pdf", F), ("env_row_cdf", F), ("env_col_cdf", F), ("env_limit", F),
 ]
-COUNTS = ["n_tris", "n_lights", "n_planes", "n_spheres", "n_textures", "tex_size"]
+COUNTS = ["n_tris", "n_lights", "n_planes", "n_spheres", "n_textures", "tex_size",
+          "env_on", "env_height", "env_width", "env_light_height", "env_light_width"]
 
 
 class _Scene(ctypes.Structure):
@@ -48,10 +50,13 @@ class SceneHandle:
         self.lib = native.load()
         self.pointer = None
         arrays = {name: np.ascontiguousarray(scene[name], dtype=dtype) for name, dtype in SCENE_FIELDS}
-        self._atlas = arrays["tex_atlas"]  # C++ reads this one in place, so keep it alive
+        # C++ reads these in place, so keep them alive
+        self._in_place = [array for name, array in arrays.items() if name == "tex_atlas" or name.startswith("env_")]
         counts = dict(n_tris=len(arrays["tri_v0"]), n_lights=len(arrays["tri_light_idx"]),
                       n_planes=int(scene["n_planes"]), n_spheres=int(scene["n_spheres"]),
-                      n_textures=len(self._atlas), tex_size=TEX_SIZE)
+                      n_textures=len(arrays["tex_atlas"]), tex_size=TEX_SIZE, env_on=int(scene["env_on"]),
+                      env_height=arrays["env_map"].shape[0], env_width=arrays["env_map"].shape[1],
+                      env_light_height=arrays["env_pdf"].shape[0], env_light_width=arrays["env_pdf"].shape[1])
         desc = _Scene(**{name: native.pointer(arrays[name], dtype) for name, dtype in SCENE_FIELDS}, **counts)
         self.pointer = ctypes.c_void_p(self.lib.rt_scene_create(ctypes.byref(desc)))
         if not self.pointer:

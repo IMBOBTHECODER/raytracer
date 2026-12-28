@@ -26,6 +26,7 @@ constexpr int   TILE      = 8;  // pixels per side of the squares that threads t
 constexpr uint32_t PAIR_PIXEL = 0, PAIR_LENS = 1, PAIR_BOUNCE_BASE = 2, PAIRS_PER_BOUNCE = 3;
 constexpr uint32_t PAIR_SCATTER = 0, PAIR_LIGHT = 1, PAIR_MATERIAL = 2;
 constexpr float ROULETTE_BELOW = 0.1f;
+constexpr float FUZZ_MIN = 0.02f;  // metal smoother than this counts as a mirror
 
 // Material numbers of planes and spheres, see MATERIALS in raytracer/scene.py
 constexpr int METAL = 1, GLASS = 2, EMISSIVE = 3;
@@ -76,7 +77,9 @@ struct SceneDesc {
     const int32_t* sphere_material;
     const float *sphere_metal_fuzz, *sphere_emission;
     const float* atlas;
+    const float *env_map, *env_light, *env_pdf, *env_row_cdf, *env_col_cdf, *env_limit;  // see environment.py
     int64_t n_tris, n_lights, n_planes, n_spheres, n_textures, tex_size;
+    int64_t env_on, env_height, env_width, env_light_height, env_light_width;
 };
 
 // The field order must match _Camera in raytracer/backends/cpp_cpu.py.
@@ -601,10 +604,26 @@ inline float glass_eta(const Scene& sc, const Hit& hit, Vec point, Vec ray_d) {
     return facing < 0.0f ? 1.0f / GLASS_IOR : GLASS_IOR;
 }
 
+// How a path bounced last. It decides whether light rays could have found the same light.
+// FUZZY: blurry metal. MIRROR: also glass, and a ray from the camera.
+enum Kind { MATTE, FUZZY, MIRROR };
+
+// Pdf of blurry metal reflecting towards `direction`: the bounce aims at a random point on a
+// sphere of radius `fuzz` around the end of the mirror direction
+inline float fuzz_pdf(Vec mirror, float fuzz, Vec direction) {
+    float b = dot(mirror, direction);
+    float disc = b * b - 1.0f + fuzz * fuzz;
+    if (disc <= 0.0f) return 0.0f;
+    float root = std::max(std::sqrt(disc), 1e-3f * fuzz);
+    float near = std::max(b - root, 0.0f), far = std::max(b + root, 0.0f);
+    return (near * near + far * far) / (4.0f * PI * fuzz * root);
+}
+
 // Choose a branch and bounce. Returns false if the path ends here.
-bool scatter(const Surface& s, Vec d, float eta, float r, float su1, float su2, Vec& out, float& pdf) {
+bool scatter(const Surface& s, Vec d, float eta, float r, float su1, float su2, Vec& out, float& pdf, Kind& kind) {
     Vec normal = s.normal;
     pdf = 1.0f;
+    kind = MIRROR;
     if (r < s.transmission) {  // Glass
         float cos_in = std::min(-dot(d, normal), 1.0f);
         float cos2_out = 1.0f - eta * eta * (1.0f - cos_in * cos_in);  // Snell's law; negative = can't get out
@@ -623,7 +642,12 @@ bool scatter(const Surface& s, Vec d, float eta, float r, float su1, float su2, 
         float cos_t = 1.0f - 2.0f * su2;
         float sin_t = std::sqrt(std::max(0.0f, 1.0f - cos_t * cos_t));
         Vec fuzz = {sin_t * std::cos(phi), cos_t, sin_t * std::sin(phi)};
-        out = d - normal * (2 * dot(d, normal)) + fuzz * s.roughness;
+        Vec mirror = d - normal * (2 * dot(d, normal));
+        out = mirror + fuzz * s.roughness;
+        if (s.roughness >= FUZZ_MIN) {
+            kind = FUZZY;
+            pdf = fuzz_pdf(mirror, s.roughness, normalize(out));
+        }
         return dot(out, normal) > 0;
     }
     // Diffuse: cosine-weighted hemisphere (Malley's method)
@@ -633,6 +657,7 @@ bool scatter(const Surface& s, Vec d, float eta, float r, float su1, float su2, 
     basis(normal, tangent, bitangent);
     out = tangent * (sin_t * std::cos(phi)) + bitangent * (sin_t * std::sin(phi)) + normal * cos_t;
     pdf = cos_t / PI;
+    kind = MATTE;
     return true;
 }
 
@@ -692,6 +717,96 @@ Vec direct_light(const Scene& sc, Vec point, Vec normal, Vec colour, float lu1, 
     return total;
 }
 
+// ── HDRI background, see environment.py ─────────────────────────────────────
+
+// Where a direction is in the picture, both 0 to 1
+inline void env_uv(Vec d, float& u, float& v) {
+    u = 0.5f + std::atan2(d.z, d.x) / (2.0f * PI);
+    v = std::atan2(std::sqrt(d.x * d.x + d.z * d.z), d.y) / PI;
+}
+
+inline Vec cap(Vec a, float limit) { return {std::min(a.x, limit), std::min(a.y, limit), std::min(a.z, limit)}; }
+
+// What a camera or mirror ray sees, smoothly blended between pixels
+Vec env_view(const SceneDesc& e, Vec d) {
+    const int h = (int)e.env_height, w = (int)e.env_width;
+    float u, v;
+    env_uv(d, u, v);
+    if (!(u >= 0.0f && v >= 0.0f)) return {0, 0, 0};  // a broken (NaN) direction must not read outside the picture
+    float x = u * float(w) - 0.5f, y = std::min(std::max(v * float(h) - 0.5f, 0.0f), float(h - 1));
+    float left = std::floor(x);
+    int x0 = ((int)left + w) % w, x1 = (x0 + 1) % w;  // the left and right edges meet
+    int y0 = (int)y, y1 = std::min(y0 + 1, h - 1);
+    float fx = x - left, fy = y - float(y0);
+    auto at = [&](int row, int col) { return load(e.env_map, (int64_t)row * w + col); };
+    Vec top = at(y0, x0) * (1.0f - fx) + at(y0, x1) * fx;
+    Vec bottom = at(y1, x0) * (1.0f - fx) + at(y1, x1) * fx;
+    return top * (1.0f - fy) + bottom * fy;
+}
+
+// Light from a ray that left the scene
+Vec sky(const Scene& sc, Vec d, Kind kind, float prev_pdf, bool detour) {
+    const SceneDesc& e = sc.desc;
+    if (!e.env_on) return background(d);
+    if (kind == MIRROR) {
+        Vec light = env_view(e, d);
+        return detour ? cap(light, *e.env_limit) : light;
+    }
+    const int h = (int)e.env_light_height, w = (int)e.env_light_width;
+    float u, v;
+    env_uv(d, u, v);
+    if (!(u >= 0.0f && v >= 0.0f)) return {0, 0, 0};
+    int64_t pixel = (int64_t)std::min(int(v * float(h)), h - 1) * w + std::min(int(u * float(w)), w - 1);
+    return load(e.env_light, pixel) * power_heuristic(prev_pdf, e.env_pdf[pixel]);
+}
+
+// Index of the first entry above r. The last entry is 1, so there always is one.
+// `share`: how far r is between the entry before it and this one.
+inline int first_above(const float* cdf, int n, float r, float& share) {
+    int low = 0, high = n - 1;
+    while (low < high) {
+        int middle = (low + high) / 2;
+        if (cdf[middle] > r)
+            high = middle;
+        else
+            low = middle + 1;
+    }
+    float before = low > 0 ? cdf[low - 1] : 0.0f;
+    share = (r - before) / (cdf[low] - before);
+    return low;
+}
+
+// Next-event estimation for the HDRI: aim at a direction, preferring the bright parts of the
+// picture. matte, metal: shares of the light each part reflects.
+Vec env_direct(const Scene& sc, Vec point, Vec ray_d, const Surface& s, float matte, float metal,
+               float lu1, float lu2, bool detour) {
+    const SceneDesc& e = sc.desc;
+    const int h = (int)e.env_light_height, w = (int)e.env_light_width;
+    float down, along;
+    int row = first_above(e.env_row_cdf, h, lu1, down);
+    int col = first_above(e.env_col_cdf + (int64_t)row * w, w, lu2, along);
+    // Even over the pixel's patch of the sky, so the pdf is the same everywhere in it
+    float y = std::cos(PI * float(row) / float(h)) * (1.0f - down) + std::cos(PI * float(row + 1) / float(h)) * down;
+    float level = std::sqrt(std::max(0.0f, 1.0f - y * y));
+    float phi = 2.0f * PI * ((float(col) + along) / float(w) - 0.5f);
+    Vec dir = {level * std::cos(phi), y, level * std::sin(phi)};
+
+    const int64_t pixel = (int64_t)row * w + col;
+    float pdf = e.env_pdf[pixel], cos_s = dot(dir, s.normal);
+    if (!(pdf > 0.0f && cos_s > 0.0f)) return {0, 0, 0};
+    float diffuse = matte * cos_s / PI * power_heuristic(pdf, cos_s / PI) / pdf;
+    float gloss = 0.0f;
+    if (metal > 0.0f && s.roughness >= FUZZ_MIN) {
+        float chance = fuzz_pdf(ray_d - s.normal * (2 * dot(ray_d, s.normal)), s.roughness, dir);
+        gloss = metal * chance * power_heuristic(pdf, chance) / pdf;
+    }
+    if (diffuse + gloss <= 0.0f || blocked(sc, point, dir, T_MAX, -1)) return {0, 0, 0};
+    Vec light = load(e.env_light, pixel);
+    Vec shine = light * gloss;
+    if (detour) shine = cap(shine, *e.env_limit);
+    return s.colour * (light * diffuse + shine);
+}
+
 // ── Path tracing ────────────────────────────────────────────────────────────
 
 Vec ray_colour(const Scene& sc, const Sampler& sampler, Vec ray_o, Vec ray_d, int depth_limit) {
@@ -699,11 +814,12 @@ Vec ray_colour(const Scene& sc, const Sampler& sampler, Vec ray_o, Vec ray_d, in
     Vec throughput = {1, 1, 1};
     Vec prev_point = ray_o;
     float prev_pdf = 1.0f;
-    bool prev_specular = true;  // camera ray: always include emission at full weight
+    Kind kind = MIRROR;   // camera ray: always include emission at full weight
+    bool detour = false;  // has it bounced off anything but a mirror or glass?
 
     for (int bounce = 0; bounce < depth_limit; bounce++) {
         Hit hit = scene_hit(sc, ray_o, ray_d);
-        if (hit.type == -1) return colour + throughput * background(ray_d);
+        if (hit.type == -1) return colour + throughput * sky(sc, ray_d, kind, prev_pdf, detour);
 
         Vec point = ray_o + ray_d * hit.t;
         Surface s = surface(sc, hit, point, ray_d);
@@ -711,7 +827,7 @@ Vec ray_colour(const Scene& sc, const Sampler& sampler, Vec ray_o, Vec ray_d, in
         // Emissive: MIS-weighted BRDF contribution
         if (std::max({s.emission.x, s.emission.y, s.emission.z}) > 0.0f) {
             float w = 1.0f;
-            if (!prev_specular) {
+            if (kind == MATTE) {
                 if (hit.type == 2) {
                     w = power_heuristic(prev_pdf, sphere_light_pdf(sc.spheres[hit.index], prev_point, ray_d));
                 } else if (hit.type == 0) {
@@ -729,18 +845,23 @@ Vec ray_colour(const Scene& sc, const Sampler& sampler, Vec ray_o, Vec ray_d, in
         }
 
         const uint32_t base = PAIR_BOUNCE_BASE + (uint32_t)bounce * PAIRS_PER_BOUNCE;
-        bool specular = s.metalness >= 0.5f || s.transmission >= 0.5f;
-        if (!specular) {
+        // The chances of each branch in scatter()
+        const float matte = std::max(0.0f, 1.0f - s.transmission - s.metalness);
+        const float metal = std::min(s.metalness, 1.0f - s.transmission);
+        if (matte > 0.0f || (sc.desc.env_on && metal > 0.0f && s.roughness >= FUZZ_MIN)) {
             float lu1, lu2;
             sampler.pair(base + PAIR_LIGHT, lu1, lu2);
-            colour = colour + throughput * direct_light(sc, point, s.normal, s.colour, lu1, lu2);
+            Vec light = {0, 0, 0};
+            if (matte > 0.0f) light = direct_light(sc, point, s.normal, s.colour, lu1, lu2) * matte;
+            if (sc.desc.env_on) light = light + env_direct(sc, point, ray_d, s, matte, metal, lu1, lu2, detour);
+            colour = colour + throughput * light;
         }
 
         float r_mat, unused, su1, su2, pdf;
         sampler.pair(base + PAIR_MATERIAL, r_mat, unused);
         sampler.pair(base + PAIR_SCATTER, su1, su2);
         Vec out;
-        if (!scatter(s, ray_d, glass_eta(sc, hit, point, ray_d), r_mat, su1, su2, out, pdf)) break;
+        if (!scatter(s, ray_d, glass_eta(sc, hit, point, ray_d), r_mat, su1, su2, out, pdf, kind)) break;
         throughput = throughput * s.colour;
         // Russian roulette, see sampling.py
         float keep = std::max({throughput.x, throughput.y, throughput.z}) / ROULETTE_BELOW;
@@ -752,7 +873,7 @@ Vec ray_colour(const Scene& sc, const Sampler& sampler, Vec ray_o, Vec ray_d, in
         }
         prev_point = point;
         prev_pdf = pdf;
-        prev_specular = specular;
+        detour = detour || kind != MIRROR;
         ray_o = point;
         ray_d = normalize(out);
     }
@@ -793,8 +914,8 @@ RT_API int rt_supported() {
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 }
 
-// Copy the scene into the layout used here. The texture atlas is not copied, so the caller
-// must keep it. Returns null on failure.
+// Copy the scene into the layout used here. The texture atlas and the HDRI are not
+// copied, so the caller must keep them. Returns null on failure.
 RT_API void* rt_scene_create(const SceneDesc* desc) try {
     const SceneDesc& d = *desc;
     auto scene = std::make_unique<Scene>();

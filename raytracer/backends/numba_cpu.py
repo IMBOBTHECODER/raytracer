@@ -5,7 +5,7 @@ then run tests/compare_backends.py. Vectors are plain
 (x, y, z) tuples because small NumPy arrays are slow to allocate inside a kernel.
 """
 from collections import namedtuple
-from math import cos, pi, sin, sqrt
+from math import atan2, cos, pi, sin, sqrt
 
 import numba
 import numpy as np
@@ -19,6 +19,7 @@ from .base import Backend
 
 BVH_STACK_SIZE = 64
 GLASS_IOR      = 1.5
+FUZZ_MIN       = 0.02  # metal smoother than this counts as a mirror
 BAND_ROWS      = 16   # rows per kernel call; between calls we report progress and allow Ctrl+C
 CHUNK_PIXELS   = 64   # pixels a thread takes at a time, so slow regions are shared out
 
@@ -27,7 +28,11 @@ Tris    = namedtuple("Tris", "v0 v1 v2 colour roughness metalness transmission e
 Bvh     = namedtuple("Bvh", "bbox_min bbox_max left right tri_start tri_end tri_indices")
 Planes  = namedtuple("Planes", "point normal material metal_fuzz emission")
 Spheres = namedtuple("Spheres", "center radius colour material metal_fuzz emission")
-Scene   = namedtuple("Scene", "tris bvh planes n_planes spheres n_spheres atlas")
+Env     = namedtuple("Env", "map light pdf row_cdf col_cdf limit")  # see environment.py
+Scene   = namedtuple("Scene", "tris bvh planes n_planes spheres n_spheres atlas env env_on")
+
+# How a path bounced last. It decides whether light rays could have found the same light
+MATTE, FUZZY, MIRROR = 0, 1, 2  # FUZZY: blurry metal. MIRROR: also glass, and a ray from the camera
 
 _jit = njit(cache=True, error_model="numpy")
 
@@ -292,8 +297,20 @@ def sphere_light_pdf(spheres, i, point, direction):
     return pdf if dot(direction, w) > cos_max else 0.0
 
 @_jit
+def fuzz_pdf(mirror, fuzz, direction):
+    """PDF of blurry metal reflecting towards `direction`: the bounce aims at a random point
+    on a sphere of radius `fuzz` around the end of the mirror direction."""
+    b = dot(mirror, direction)
+    disc = b * b - 1.0 + fuzz * fuzz
+    if disc <= 0.0:
+        return 0.0
+    root = max(sqrt(disc), 1e-3 * fuzz)
+    near, far = max(b - root, 0.0), max(b + root, 0.0)
+    return (near * near + far * far) / (4.0 * pi * fuzz * root)
+
+@_jit
 def scatter(roughness, metalness, transmission, d, normal, eta, r, su1, su2):
-    """Choose a branch and bounce. Returns (direction, pdf, did_scatter). eta: see glass_eta()."""
+    """Choose a branch and bounce. Returns (direction, pdf, kind, did_scatter). eta: see glass_eta()."""
     if r < transmission:  # Glass
         cos_in = min(-dot(d, normal), 1.0)
         cos2_out = 1.0 - eta * eta * (1.0 - cos_in * cos_in)  # Snell's law; negative = can't get out
@@ -301,23 +318,26 @@ def scatter(roughness, metalness, transmission, d, normal, eta, r, su1, su2):
         r0 = ((1 - GLASS_IOR) / (1 + GLASS_IOR)) ** 2
         cos_air = cos_out if eta > 1.0 else cos_in  # Schlick's formula needs the angle in the air
         if cos2_out <= 0.0 or su1 < r0 + (1 - r0) * (1 - cos_air) ** 5:
-            return add(d, scale(normal, 2 * cos_in)), 1.0, True
-        return add(scale(d, eta), scale(normal, eta * cos_in - cos_out)), 1.0, True
+            return add(d, scale(normal, 2 * cos_in)), 1.0, MIRROR, True
+        return add(scale(d, eta), scale(normal, eta * cos_in - cos_out)), 1.0, MIRROR, True
 
     if r < transmission + metalness:  # Metal — mirror direction plus uniform sphere fuzz
         phi = 2.0 * pi * su1
         cos_t = 1.0 - 2.0 * su2
         sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t))
         fuzz = (sin_t * cos(phi), cos_t, sin_t * sin(phi))
-        out = add(sub(d, scale(normal, 2 * dot(d, normal))), scale(fuzz, roughness))
-        return out, 1.0, dot(out, normal) > 0
+        mirror = sub(d, scale(normal, 2 * dot(d, normal)))
+        out = add(mirror, scale(fuzz, roughness))
+        if roughness < FUZZ_MIN:
+            return out, 1.0, MIRROR, dot(out, normal) > 0
+        return out, fuzz_pdf(mirror, roughness, normalize(out)), FUZZY, dot(out, normal) > 0
 
     # Diffuse — cosine-weighted hemisphere (Malley's method)
     phi = 2.0 * pi * su1
     sin_t, cos_t = sqrt(su2), sqrt(max(0.0, 1.0 - su2))
     tangent, bitangent = basis(normal)
     out = combine(tangent, sin_t * cos(phi), bitangent, sin_t * sin(phi), normal, cos_t)
-    return out, cos_t / pi, True
+    return out, cos_t / pi, MATTE, True
 
 @_jit
 def glass_eta(sc, hit_type, i, point, ray_d):
@@ -432,6 +452,101 @@ def direct_light(sc, point, normal, colour, lu1, lu2, stack):
     return total
 
 
+# ── HDRI background, see environment.py ──────────────────────────────────────
+
+@_jit
+def env_uv(d):
+    """Where a direction is in the picture, both 0 to 1."""
+    return 0.5 + atan2(d[2], d[0]) / (2.0 * pi), atan2(sqrt(d[0] * d[0] + d[2] * d[2]), d[1]) / pi
+
+@_jit
+def env_view(env, d):
+    """What a camera or mirror ray sees, smoothly blended between pixels."""
+    h, w = env.map.shape[0], env.map.shape[1]
+    u, v = env_uv(d)
+    if not (u >= 0.0 and v >= 0.0):  # a broken (NaN) direction must not read outside the picture
+        return (0.0, 0.0, 0.0)
+    x, y = u * w - 0.5, min(max(v * h - 0.5, 0.0), h - 1.0)
+    left = np.floor(x)
+    x0 = (int(left) + w) % w;  x1 = (x0 + 1) % w  # the left and right edges meet
+    y0 = int(y);               y1 = min(y0 + 1, h - 1)
+    fx, fy = x - left, y - y0
+    top = add(scale(vec(env.map[y0], x0), 1.0 - fx), scale(vec(env.map[y0], x1), fx))
+    bot = add(scale(vec(env.map[y1], x0), 1.0 - fx), scale(vec(env.map[y1], x1), fx))
+    return add(scale(top, 1.0 - fy), scale(bot, fy))
+
+@_jit
+def sky(sc, d, kind, prev_pdf, detour):
+    """Light from a ray that left the scene."""
+    if not sc.env_on:
+        return background(d)
+    env = sc.env
+    if kind == MIRROR:
+        light = env_view(env, d)
+        if detour:
+            limit = float(env.limit[0])
+            light = (min(light[0], limit), min(light[1], limit), min(light[2], limit))
+        return light
+    h, w = env.pdf.shape
+    u, v = env_uv(d)
+    if not (u >= 0.0 and v >= 0.0):
+        return (0.0, 0.0, 0.0)
+    row, col = min(int(v * h), h - 1), min(int(u * w), w - 1)
+    return scale(vec(env.light[row], col), power_heuristic(prev_pdf, float(env.pdf[row, col])))
+
+@_jit
+def first_above(cdf, r):
+    """Index of the first entry above r. The last entry is 1, so there always is one."""
+    low, high = 0, len(cdf) - 1
+    while low < high:
+        middle = (low + high) // 2
+        if cdf[middle] > r:
+            high = middle
+        else:
+            low = middle + 1
+    return low
+
+@_jit
+def env_sample(env, r1, r2):
+    """Pick a direction, preferring the bright parts of the picture. Returns (dir, row, col)."""
+    h, w = env.pdf.shape
+    row = first_above(env.row_cdf, r1)
+    before = float(env.row_cdf[row - 1]) if row > 0 else 0.0
+    down = (r1 - before) / (float(env.row_cdf[row]) - before)
+    columns = env.col_cdf[row]
+    col = first_above(columns, r2)
+    before = float(columns[col - 1]) if col > 0 else 0.0
+    along = (r2 - before) / (float(columns[col]) - before)
+    # Even over the pixel's patch of the sky, so the pdf is the same everywhere in it
+    y = cos(pi * row / h) * (1.0 - down) + cos(pi * (row + 1) / h) * down
+    level = sqrt(max(0.0, 1.0 - y * y))
+    phi = 2.0 * pi * ((col + along) / w - 0.5)
+    return (level * cos(phi), y, level * sin(phi)), row, col
+
+@_jit
+def env_direct(sc, point, ray_d, normal, colour, matte, metal, fuzz, lu1, lu2, detour, stack):
+    """Next-event estimation for the HDRI. matte, metal: shares of the light each part reflects."""
+    env = sc.env
+    ldir, row, col = env_sample(env, lu1, lu2)
+    pdf = float(env.pdf[row, col])
+    cos_s = dot(ldir, normal)
+    if pdf <= 0.0 or cos_s <= 0.0:
+        return (0.0, 0.0, 0.0)
+    diffuse = matte * cos_s / pi * power_heuristic(pdf, cos_s / pi) / pdf
+    gloss = 0.0
+    if metal > 0.0 and fuzz >= FUZZ_MIN:
+        chance = fuzz_pdf(sub(ray_d, scale(normal, 2 * dot(ray_d, normal))), fuzz, ldir)
+        gloss = metal * chance * power_heuristic(pdf, chance) / pdf
+    if diffuse + gloss <= 0.0 or scene_hit(sc, point, ldir, 0.001, 1e30, stack)[1] != -1:
+        return (0.0, 0.0, 0.0)
+    light = vec(env.light[row], col)
+    shine = scale(light, gloss)
+    if detour:
+        limit = float(env.limit[0])
+        shine = (min(shine[0], limit), min(shine[1], limit), min(shine[2], limit))
+    return mul(colour, add(scale(light, diffuse), shine))
+
+
 # ── Path tracing ─────────────────────────────────────────────────────────────
 
 @_jit
@@ -440,12 +555,13 @@ def ray_colour(sc, table, ray_o, ray_d, s, seed, depth_limit, stack):
     throughput = (1.0, 1.0, 1.0)
     prev_point = ray_o
     prev_pdf = 1.0
-    prev_specular = True  # camera ray: always include emission at full weight
+    kind = MIRROR  # camera ray: always include emission at full weight
+    detour = False  # has it bounced off anything but a mirror or glass?
 
     for bounce in range(depth_limit):
         t, hit_type, i, u, v = scene_hit(sc, ray_o, ray_d, 0.001, 1e30, stack)
         if hit_type == -1:
-            return add(colour, mul(throughput, background(ray_d)))
+            return add(colour, mul(throughput, sky(sc, ray_d, kind, prev_pdf, detour)))
 
         point = add(ray_o, scale(ray_d, t))
         normal, mat_colour, rough, metal, trans, emission = surface(sc, hit_type, i, point, ray_d, u, v)
@@ -453,7 +569,7 @@ def ray_colour(sc, table, ray_o, ray_d, s, seed, depth_limit, stack):
         # Emissive — MIS-weighted BRDF contribution
         if max(emission[0], emission[1], emission[2]) > 0.0:
             w = 1.0
-            if not prev_specular:
+            if kind == MATTE:
                 if hit_type == 2:
                     w = power_heuristic(prev_pdf, sphere_light_pdf(sc.spheres, i, prev_point, ray_d))
                 elif hit_type == 0:
@@ -467,16 +583,22 @@ def ray_colour(sc, table, ray_o, ray_d, s, seed, depth_limit, stack):
                 return colour
 
         base = PAIR_BOUNCE_BASE + bounce * PAIRS_PER_BOUNCE
-        specular = metal >= 0.5 or trans >= 0.5
-        if not specular:
+        matte_share = max(0.0, 1.0 - trans - metal)  # the chances of each branch in scatter()
+        metal_share = min(metal, 1.0 - trans)
+        if matte_share > 0.0 or (sc.env_on and metal_share > 0.0 and rough >= FUZZ_MIN):
             lu1, lu2 = sample_pair(table, s, base + PAIR_LIGHT, seed)
-            light = direct_light(sc, point, normal, mat_colour, lu1, lu2, stack)
+            light = (0.0, 0.0, 0.0)
+            if matte_share > 0.0:
+                light = scale(direct_light(sc, point, normal, mat_colour, lu1, lu2, stack), matte_share)
+            if sc.env_on:
+                light = add(light, env_direct(sc, point, ray_d, normal, mat_colour, matte_share, metal_share,
+                                              rough, lu1, lu2, detour, stack))
             colour = add(colour, mul(throughput, light))
 
         r_mat, r_stop = sample_pair(table, s, base + PAIR_MATERIAL, seed)
         su1, su2 = sample_pair(table, s, base + PAIR_SCATTER, seed)
-        out, pdf, did_scatter = scatter(rough, metal, trans, ray_d, normal,
-                                        glass_eta(sc, hit_type, i, point, ray_d), r_mat, su1, su2)
+        out, pdf, kind, did_scatter = scatter(rough, metal, trans, ray_d, normal,
+                                              glass_eta(sc, hit_type, i, point, ray_d), r_mat, su1, su2)
         if not did_scatter:
             break
         throughput = mul(throughput, mat_colour)
@@ -485,7 +607,8 @@ def ray_colour(sc, table, ray_o, ray_d, s, seed, depth_limit, stack):
             if r_stop >= keep:
                 break
             throughput = scale(throughput, 1.0 / keep)
-        prev_point, prev_pdf, prev_specular = point, pdf, specular
+        prev_point, prev_pdf = point, pdf
+        detour = detour or kind != MIRROR
         ray_o, ray_d = point, normalize(out)
     return colour
 
@@ -512,14 +635,14 @@ def render_pixel(sc, table, j, i, seed, spp, depth_limit, cam, stack):
 
 @njit(cache=True, error_model="numpy", parallel=True)
 def render_band(fb, row0, row1, spp, depth_limit, table, seeds,
-                tris, bvh, planes, n_planes, spheres, n_spheres, atlas,
+                tris, bvh, planes, n_planes, spheres, n_spheres, atlas, env, env_on,
                 center, cam_u, cam_v, pixel00, delta_u, delta_v, aperture, focus_dist):
     """Render rows row0..row1 into fb. Arguments are flat because Numba cannot pass
     nested tuples into a parallel loop."""
     width = fb.shape[1]
     for p in prange((row1 - row0) * width):
         j, i = row0 + p // width, p % width
-        sc = Scene(tris, bvh, planes, n_planes, spheres, n_spheres, atlas)
+        sc = Scene(tris, bvh, planes, n_planes, spheres, n_spheres, atlas, env, env_on)
         cam = Camera(center, cam_u, cam_v, pixel00, delta_u, delta_v, aperture, focus_dist)
         stack = np.empty(BVH_STACK_SIZE, dtype=np.int32)
         colour = render_pixel(sc, table, j, i, seeds[j, i], spp, depth_limit, cam, stack)
@@ -537,7 +660,8 @@ class BackendImpl(Backend):
                                          for f in cls._fields))
         self.arrays = Scene(pick(Tris, "tri_"), pick(Bvh, "bvh_"),
                             pick(Planes, "plane_"), self.n_planes,
-                            pick(Spheres, "sphere_"), self.n_spheres, self.scene["tex_atlas"])
+                            pick(Spheres, "sphere_"), self.n_spheres, self.scene["tex_atlas"],
+                            pick(Env, "env_"), bool(self.scene["env_on"]))
 
     def begin(self, camera):
         self.camera = ([tuple(float(x) for x in vec) for vec in camera[:6]]

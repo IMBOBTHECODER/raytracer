@@ -13,22 +13,29 @@ from ..scene import TEX_SIZE
 from .base import Backend, BackendUnavailable
 
 GLASS_IOR      = 1.5
+FUZZ_MIN       = 0.02  # metal smoother than this counts as a mirror
 BVH_STACK_SIZE = 64   # max tree depth * 2; increase if your BVH is very deep
+
+# How a path bounced last. It decides whether light rays could have found the same light
+MATTE, FUZZY, MIRROR = 0, 1, 2  # FUZZY: blurry metal. MIRROR: also glass, and a ray from the camera
 
 # Fields filled by BackendImpl.setup(). Kernels read them as globals.
 _VEC3 = ("tri_v0", "tri_v1", "tri_v2", "tri_colour", "tri_emission", "tri_normal",
          "tri_n0", "tri_n1", "tri_n2", "tex_atlas", "bvh_bbox_min", "bvh_bbox_max",
-         "plane_point", "plane_normal", "sphere_center", "sphere_colour")
+         "plane_point", "plane_normal", "sphere_center", "sphere_colour", "env_map", "env_light")
 _VEC2 = ("tri_uv0", "tri_uv1", "tri_uv2")
 _F32  = ("tri_roughness", "tri_metalness", "tri_transmission",
          "plane_metal_fuzz", "plane_emission",
-         "sphere_radius", "sphere_metal_fuzz", "sphere_emission")
+         "sphere_radius", "sphere_metal_fuzz", "sphere_emission",
+         "env_pdf", "env_row_cdf", "env_col_cdf")
 _I32  = ("tri_has_smooth", "tri_tex_id", "tri_emis_tex_id", "tri_light_idx", "tri_glass_side",
          "bvh_left", "bvh_right", "bvh_tri_start", "bvh_tri_end", "bvh_tri_indices",
          "plane_material", "sphere_material")
 
 # Python-scope numbers captured when the kernel compiles
 n_planes = n_spheres = n_tri_lights = 0
+env_on = 0         # 1 = there is an HDRI background, see environment.py
+env_limit = 0.0
 img_height = img_width = spp = depth_limit = 0
 tri_light_pdf_scale = 1.0   # = 1/n_tri_lights; pre-divided so the kernel never divides by 0
 
@@ -275,12 +282,27 @@ def glass_eta(hit_type, i, point, ray_d) -> ti.f32:
     return eta
 
 @ti.func
+def fuzz_pdf(mirror, fuzz: ti.f32, direction) -> ti.f32:
+    """PDF of blurry metal reflecting towards `direction`: the bounce aims at a random point
+    on a sphere of radius `fuzz` around the end of the mirror direction."""
+    b    = tm.dot(mirror, direction)
+    disc = b * b - 1.0 + fuzz * fuzz
+    pdf  = 0.0
+    if disc > 0.0:
+        root = tm.max(tm.sqrt(disc), 1e-3 * fuzz)
+        near = tm.max(b - root, 0.0)
+        far  = tm.max(b + root, 0.0)
+        pdf  = (near * near + far * far) / (4.0 * tm.pi * fuzz * root)
+    return pdf
+
+@ti.func
 def scatter(colour, roughness, metalness, transmission, ray_d, normal, eta: ti.f32,
             r: ti.f32, su1: ti.f32, su2: ti.f32):
     """Material BRDF. r picks the branch; su1, su2 pick the direction. eta: see glass_eta()."""
     scatter_dir = tm.vec3(0.0)
     attenuation = colour
     did_scatter = False
+    kind = MIRROR
 
     pdf = 0.0
 
@@ -300,15 +322,18 @@ def scatter(colour, roughness, metalness, transmission, ray_d, normal, eta: ti.f
 
     elif r < transmission + metalness:  # Metal — uniform sphere fuzz via su1/su2
         d = normalize(ray_d)
-        reflected = d - 2 * tm.dot(d, normal) * normal
+        mirror = d - 2 * tm.dot(d, normal) * normal
         fuzz_phi   = 2.0 * tm.pi * su1
         fuzz_cos_t = 1.0 - 2.0 * su2
         fuzz_sin_t = tm.sqrt(tm.max(0.0, 1.0 - fuzz_cos_t * fuzz_cos_t))
-        reflected += roughness * tm.vec3(fuzz_sin_t * tm.cos(fuzz_phi),
-                                         fuzz_cos_t,
-                                         fuzz_sin_t * tm.sin(fuzz_phi))
+        reflected = mirror + roughness * tm.vec3(fuzz_sin_t * tm.cos(fuzz_phi),
+                                                 fuzz_cos_t,
+                                                 fuzz_sin_t * tm.sin(fuzz_phi))
         did_scatter = tm.dot(reflected, normal) > 0
         pdf = 1.0
+        if roughness >= FUZZ_MIN:
+            kind = FUZZY
+            pdf = fuzz_pdf(mirror, roughness, normalize(reflected))
         scatter_dir = reflected
 
     else:  # Diffuse — cosine-weighted hemisphere via su1/su2 (Malley's method)
@@ -324,9 +349,10 @@ def scatter(colour, roughness, metalness, transmission, ray_d, normal, eta: ti.f
                        + diff_sin_t * tm.sin(diff_phi) * bitangent
                        + diff_cos_t * normal)
         pdf = diff_cos_t / tm.pi
+        kind = MATTE
         did_scatter = True
 
-    return scatter_dir, attenuation, pdf, did_scatter
+    return scatter_dir, attenuation, pdf, kind, did_scatter
 
 
 @ti.func
@@ -399,19 +425,123 @@ def scene_hit(ray_o, ray_d, t_min, t_max):
 def tri_area(i):
     return 0.5 * tm.cross(tri_v1[i] - tri_v0[i], tri_v2[i] - tri_v0[i]).norm()
 
+# ── HDRI background, see environment.py ──────────────────────────────────────
+
+@ti.func
+def env_uv(d):
+    """Where a direction is in the picture, both 0 to 1."""
+    return tm.vec2(0.5 + ti.atan2(d[2], d[0]) / (2.0 * tm.pi),
+                   ti.atan2(tm.sqrt(d[0] * d[0] + d[2] * d[2]), d[1]) / tm.pi)
+
+@ti.func
+def env_view(uv):
+    """What a camera or mirror ray sees, smoothly blended between pixels."""
+    h, w = env_map.shape
+    x    = uv[0] * w - 0.5
+    y    = tm.min(tm.max(uv[1] * h - 0.5, 0.0), h - 1.0)
+    left = ti.floor(x)
+    x0   = (int(left) + w) % w
+    x1   = (x0 + 1) % w  # the left and right edges meet
+    y0   = int(y)
+    y1   = ti.min(y0 + 1, h - 1)
+    fx, fy = x - left, y - y0
+    top    = env_map[y0, x0] * (1.0 - fx) + env_map[y0, x1] * fx
+    bottom = env_map[y1, x0] * (1.0 - fx) + env_map[y1, x1] * fx
+    return top * (1.0 - fy) + bottom * fy
+
+@ti.func
+def sky(d, kind, prev_pdf: ti.f32, detour):
+    """Light from a ray that left the scene."""
+    light = tm.vec3(0.0)
+    if ti.static(env_on == 0):
+        light = background(d)
+    else:
+        uv = env_uv(d)
+        if uv[0] >= 0.0 and uv[1] >= 0.0:  # a broken (NaN) direction must not read outside the picture
+            if kind == MIRROR:
+                light = env_view(uv)
+                if detour:
+                    light = ti.min(light, env_limit)
+            else:
+                h, w  = env_pdf.shape
+                row   = ti.min(int(uv[1] * h), h - 1)
+                col   = ti.min(int(uv[0] * w), w - 1)
+                light = env_light[row, col] * power_heuristic(prev_pdf, env_pdf[row, col])
+    return light
+
+@ti.func
+def env_direct(point, ray_d, normal, colour, matte: ti.f32, metal: ti.f32, fuzz: ti.f32,
+               lu1: ti.f32, lu2: ti.f32, detour):
+    """Next-event estimation for the HDRI: aim at a direction, preferring the bright parts of
+    the picture. matte, metal: shares of the light each part reflects."""
+    h, w = env_pdf.shape
+
+    # The first entry above the random number. The last entry is 1, so there always is one
+    row, high = 0, h - 1
+    while row < high:
+        middle = (row + high) // 2
+        if env_row_cdf[middle] > lu1:
+            high = middle
+        else:
+            row = middle + 1
+    before = 0.0
+    if row > 0:
+        before = env_row_cdf[row - 1]
+    down = (lu1 - before) / (env_row_cdf[row] - before)
+
+    col = 0
+    high = w - 1
+    while col < high:
+        middle = (col + high) // 2
+        if env_col_cdf[row, middle] > lu2:
+            high = middle
+        else:
+            col = middle + 1
+    before = 0.0
+    if col > 0:
+        before = env_col_cdf[row, col - 1]
+    along = (lu2 - before) / (env_col_cdf[row, col] - before)
+
+    # Even over the pixel's patch of the sky, so the pdf is the same everywhere in it
+    y     = tm.cos(tm.pi * row / h) * (1.0 - down) + tm.cos(tm.pi * (row + 1) / h) * down
+    level = tm.sqrt(tm.max(0.0, 1.0 - y * y))
+    phi   = 2.0 * tm.pi * ((col + along) / w - 0.5)
+    ldir  = tm.vec3(level * tm.cos(phi), y, level * tm.sin(phi))
+
+    result = tm.vec3(0.0)
+    pdf    = env_pdf[row, col]
+    cos_s  = tm.dot(ldir, normal)
+    if pdf > 0.0 and cos_s > 0.0:
+        diffuse = matte * cos_s / tm.pi * power_heuristic(pdf, cos_s / tm.pi) / pdf
+        gloss   = 0.0
+        if metal > 0.0 and fuzz >= FUZZ_MIN:
+            chance = fuzz_pdf(ray_d - 2.0 * tm.dot(ray_d, normal) * normal, fuzz, ldir)
+            gloss  = metal * chance * power_heuristic(pdf, chance) / pdf
+        if diffuse + gloss > 0.0:
+            _, sh_type, _, _, _ = scene_hit(point, ldir, 0.001, 1e30)
+            if sh_type == -1:
+                light = env_light[row, col]
+                shine = light * gloss
+                if detour:
+                    shine = ti.min(shine, env_limit)
+                result = colour * (light * diffuse + shine)
+    return result
+
+
 @ti.func
 def ray_colour(ray_o, ray_d, sample_idx: ti.i32, pixel_seed: ti.u32):
     colour     = tm.vec3(0.0)
     throughput = tm.vec3(1.0)
     prev_hit_point = ray_o
     prev_brdf_pdf  = 1.0
-    prev_specular  = True  # camera ray has no BRDF; treat like delta — always include emission
+    kind   = MIRROR  # camera ray has no BRDF; treat like delta — always include emission
+    detour = False   # has it bounced off anything but a mirror or glass?
 
     for bounce in range(depth_limit):
         t, hit_type, obj_idx, u, v = scene_hit(ray_o, ray_d, 0.001, 1e30)
 
         if hit_type == -1:
-            colour += throughput * background(ray_d)
+            colour += throughput * sky(ray_d, kind, prev_brdf_pdf, detour)
             break
 
         hit_point = ray_o + t * ray_d
@@ -473,7 +603,7 @@ def ray_colour(ray_o, ray_d, sample_idx: ti.i32, pixel_seed: ti.u32):
         # ── Emissive — MIS-weighted BRDF contribution ────────────────────────
         if mat_emission.max() > 0.0:
             w_brdf = 1.0
-            if not prev_specular:
+            if kind == MATTE:
                 if hit_type == 2:  # sphere — NEE counterpart exists
                     lpdf   = sphere_light_pdf(obj_idx, prev_hit_point, ray_d)
                     w_brdf = power_heuristic(prev_brdf_pdf, lpdf)
@@ -489,11 +619,16 @@ def ray_colour(ray_o, ray_d, sample_idx: ti.i32, pixel_seed: ti.u32):
 
         base = PAIR_BOUNCE_BASE + bounce * PAIRS_PER_BOUNCE  # sample pairs of this bounce
 
-        # ── Direct light sampling (NEE) — diffuse/metal surfaces ─────────────
-        is_diffuse = mat_metalness < 0.5 and mat_trans < 0.5
-        if is_diffuse:
-            diffuse_brdf = mat_colour / tm.pi
-            lu1, lu2 = sample_pair(sample_idx, base + PAIR_LIGHT, pixel_seed)
+        # ── Direct light sampling (NEE) ──────────────────────────────────────
+        matte = tm.max(0.0, 1.0 - mat_trans - mat_metalness)  # the chances of each branch in scatter()
+        metal = tm.min(mat_metalness, 1.0 - mat_trans)
+        lu1, lu2 = sample_pair(sample_idx, base + PAIR_LIGHT, pixel_seed)
+        if ti.static(env_on != 0):
+            if matte > 0.0 or (metal > 0.0 and mat_roughness >= FUZZ_MIN):
+                colour += throughput * env_direct(hit_point, ray_d, normal, mat_colour, matte, metal,
+                                                  mat_roughness, lu1, lu2, detour)
+        if matte > 0.0:
+            diffuse_brdf = matte * mat_colour / tm.pi
             for si in range(n_spheres):
                 if sphere_material[si] == 3:
                     light_dir, lpdf = sphere_light_sample(si, hit_point, lu1, lu2)
@@ -545,7 +680,7 @@ def ray_colour(ray_o, ray_d, sample_idx: ti.i32, pixel_seed: ti.u32):
         r_mat, r_stop = sample_pair(sample_idx, base + PAIR_MATERIAL, pixel_seed)
         su1, su2 = sample_pair(sample_idx, base + PAIR_SCATTER, pixel_seed)
 
-        scatter_dir, attenuation, brdf_pdf, did_scatter = scatter(
+        scatter_dir, attenuation, brdf_pdf, kind, did_scatter = scatter(
             mat_colour, mat_roughness, mat_metalness, mat_trans, ray_d, normal,
             glass_eta(hit_type, obj_idx, hit_point, ray_d),
             r_mat, su1, su2
@@ -561,7 +696,7 @@ def ray_colour(ray_o, ray_d, sample_idx: ti.i32, pixel_seed: ti.u32):
                 break
             throughput /= keep
         prev_hit_point = hit_point
-        prev_specular  = mat_metalness >= 0.5 or mat_trans >= 0.5
+        detour = detour or kind != MIRROR
         prev_brdf_pdf  = brdf_pdf
         ray_o = hit_point
         ray_d = normalize(scatter_dir)
@@ -604,6 +739,7 @@ class BackendImpl(Backend):
     def setup(self):
         g = globals()  # Taichi kernels read fields as module globals
         g.update(n_planes=self.n_planes, n_spheres=self.n_spheres, n_tri_lights=self.n_tri_lights,
+                 env_on=int(self.scene["env_on"]), env_limit=float(self.scene["env_limit"][0]),
                  tri_light_pdf_scale=1.0 / max(self.n_tri_lights, 1),
                  img_height=self.height, img_width=self.width,
                  spp=self.spp, depth_limit=self.depth_limit)

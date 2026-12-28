@@ -27,6 +27,10 @@ MAX_POLL_SECONDS = 20
 
 MISS, TRIANGLE, PLANE, SPHERE = -1, 0, 1, 2
 
+# How a path bounced last. It decides whether light rays could have found the same light
+MATTE, FUZZY, MIRROR = 0, 1, 2  # FUZZY: blurry metal. MIRROR: also glass, and a ray from the camera
+FUZZ_MIN = 0.02  # metal smoother than this counts as a mirror
+
 
 @wp.struct
 class Scene:
@@ -69,6 +73,14 @@ class Scene:
     sphere_material: wp.array(dtype=wp.int32)
     sphere_metal_fuzz: wp.array(dtype=float)
     sphere_emission: wp.array(dtype=float)
+
+    env_on: int  # HDRI background, see environment.py
+    env_map: wp.array(dtype=wp.vec3, ndim=2)
+    env_light: wp.array(dtype=wp.vec3, ndim=2)
+    env_pdf: wp.array(dtype=float, ndim=2)
+    env_row_cdf: wp.array(dtype=float)
+    env_col_cdf: wp.array(dtype=float, ndim=2)
+    env_limit: wp.array(dtype=float)
 
 
 @wp.struct
@@ -113,6 +125,7 @@ class LightSample:
 class Bounce:
     direction: wp.vec3
     pdf: float
+    kind: int  # MATTE, FUZZY or MIRROR
     scattered: bool
 
 
@@ -303,10 +316,25 @@ def sphere_light_pdf(sc: Scene, i: int, point: wp.vec3, direction: wp.vec3) -> f
 
 
 @wp.func
+def fuzz_pdf(mirror: wp.vec3, fuzz: float, direction: wp.vec3) -> float:
+    """PDF of blurry metal reflecting towards `direction`: the bounce aims at a random point
+    on a sphere of radius `fuzz` around the end of the mirror direction."""
+    b = wp.dot(mirror, direction)
+    disc = b * b - 1.0 + fuzz * fuzz
+    if disc <= 0.0:
+        return 0.0
+    root = wp.max(wp.sqrt(disc), 0.001 * fuzz)
+    near = wp.max(b - root, 0.0)
+    far = wp.max(b + root, 0.0)
+    return (near * near + far * far) / (4.0 * PI * fuzz * root)
+
+
+@wp.func
 def scatter(sf: Surface, d: wp.vec3, r: float, su1: float, su2: float) -> Bounce:
     """Choose a material branch with r and a direction with su1, su2."""
     out = Bounce()
     out.pdf = 1.0
+    out.kind = MIRROR
     out.scattered = True
     phi = 2.0 * PI * su1
 
@@ -330,7 +358,11 @@ def scatter(sf: Surface, d: wp.vec3, r: float, su1: float, su2: float) -> Bounce
         cos_t = 1.0 - 2.0 * su2
         sin_t = wp.sqrt(wp.max(0.0, 1.0 - cos_t * cos_t))
         fuzz = wp.vec3(sin_t * wp.cos(phi), cos_t, sin_t * wp.sin(phi))
-        out.direction = d - sf.normal * (2.0 * wp.dot(d, sf.normal)) + fuzz * sf.roughness
+        mirror = d - sf.normal * (2.0 * wp.dot(d, sf.normal))
+        out.direction = mirror + fuzz * sf.roughness
+        if sf.roughness >= FUZZ_MIN:
+            out.kind = FUZZY
+            out.pdf = fuzz_pdf(mirror, sf.roughness, wp.normalize(out.direction))
         out.scattered = wp.dot(out.direction, sf.normal) > 0.0
         return out
 
@@ -341,6 +373,7 @@ def scatter(sf: Surface, d: wp.vec3, r: float, su1: float, su2: float) -> Bounce
     bitangent = wp.cross(sf.normal, tangent)
     out.direction = tangent * (sin_d * wp.cos(phi)) + bitangent * (sin_d * wp.sin(phi)) + sf.normal * cos_d
     out.pdf = cos_d / PI
+    out.kind = MATTE
     return out
 
 
@@ -456,6 +489,122 @@ def direct_light(sc: Scene, point: wp.vec3, sf: Surface, lu1: float, lu2: float)
     return total
 
 
+# ── HDRI background, see environment.py ──────────────────────────────────────
+
+@wp.func
+def env_uv(d: wp.vec3) -> wp.vec2:
+    """Where a direction is in the picture, both 0 to 1."""
+    return wp.vec2(0.5 + wp.atan2(d[2], d[0]) / (2.0 * PI),
+                   wp.atan2(wp.sqrt(d[0] * d[0] + d[2] * d[2]), d[1]) / PI)
+
+
+@wp.func
+def env_view(sc: Scene, uv: wp.vec2) -> wp.vec3:
+    """What a camera or mirror ray sees, smoothly blended between pixels."""
+    h = sc.env_map.shape[0]
+    w = sc.env_map.shape[1]
+    x = uv[0] * float(w) - 0.5
+    y = wp.clamp(uv[1] * float(h) - 0.5, 0.0, float(h - 1))
+    left = wp.floor(x)
+    x0 = (int(left) + w) % w
+    x1 = (x0 + 1) % w  # the left and right edges meet
+    y0 = int(y)
+    y1 = wp.min(y0 + 1, h - 1)
+    fx = x - left
+    fy = y - float(y0)
+    top = sc.env_map[y0, x0] * (1.0 - fx) + sc.env_map[y0, x1] * fx
+    bottom = sc.env_map[y1, x0] * (1.0 - fx) + sc.env_map[y1, x1] * fx
+    return top * (1.0 - fy) + bottom * fy
+
+
+@wp.func
+def cap(a: wp.vec3, limit: float) -> wp.vec3:
+    return wp.vec3(wp.min(a[0], limit), wp.min(a[1], limit), wp.min(a[2], limit))
+
+
+@wp.func
+def sky(sc: Scene, d: wp.vec3, kind: int, prev_pdf: float, detour: bool) -> wp.vec3:
+    """Light from a ray that left the scene."""
+    if sc.env_on == 0:
+        return background(d)
+    uv = env_uv(d)
+    if not (uv[0] >= 0.0 and uv[1] >= 0.0):  # a broken (NaN) direction must not read outside the picture
+        return wp.vec3(0.0, 0.0, 0.0)
+    if kind == MIRROR:
+        light = env_view(sc, uv)
+        if detour:
+            light = cap(light, sc.env_limit[0])
+        return light
+    h = sc.env_pdf.shape[0]
+    w = sc.env_pdf.shape[1]
+    row = wp.min(int(uv[1] * float(h)), h - 1)
+    col = wp.min(int(uv[0] * float(w)), w - 1)
+    return sc.env_light[row, col] * power_heuristic(prev_pdf, sc.env_pdf[row, col])
+
+
+@wp.func
+def env_direct(sc: Scene, point: wp.vec3, ray_d: wp.vec3, sf: Surface, matte: float, metal: float,
+               lu1: float, lu2: float, detour: bool) -> wp.vec3:
+    """Next-event estimation for the HDRI: aim at a direction, preferring the bright parts of
+    the picture. matte, metal: shares of the light each part reflects."""
+    nothing = wp.vec3(0.0, 0.0, 0.0)
+    h = sc.env_pdf.shape[0]
+    w = sc.env_pdf.shape[1]
+
+    # The first entry above the random number. The last entry is 1, so there always is one
+    row = int(0)
+    high = int(h - 1)
+    while row < high:
+        middle = (row + high) // 2
+        if sc.env_row_cdf[middle] > lu1:
+            high = middle
+        else:
+            row = middle + 1
+    before = float(0.0)
+    if row > 0:
+        before = sc.env_row_cdf[row - 1]
+    down = (lu1 - before) / (sc.env_row_cdf[row] - before)
+
+    col = int(0)
+    high = w - 1
+    while col < high:
+        middle = (col + high) // 2
+        if sc.env_col_cdf[row, middle] > lu2:
+            high = middle
+        else:
+            col = middle + 1
+    before = 0.0
+    if col > 0:
+        before = sc.env_col_cdf[row, col - 1]
+    along = (lu2 - before) / (sc.env_col_cdf[row, col] - before)
+
+    # Even over the pixel's patch of the sky, so the pdf is the same everywhere in it
+    y = wp.cos(PI * float(row) / float(h)) * (1.0 - down) + wp.cos(PI * float(row + 1) / float(h)) * down
+    level = wp.sqrt(wp.max(0.0, 1.0 - y * y))
+    phi = 2.0 * PI * ((float(col) + along) / float(w) - 0.5)
+    ldir = wp.vec3(level * wp.cos(phi), y, level * wp.sin(phi))
+
+    pdf = sc.env_pdf[row, col]
+    cos_s = wp.dot(ldir, sf.normal)
+    if pdf <= 0.0 or cos_s <= 0.0:
+        return nothing
+    diffuse = matte * cos_s / PI * power_heuristic(pdf, cos_s / PI) / pdf
+    gloss = 0.0
+    if metal > 0.0 and sf.roughness >= FUZZ_MIN:
+        chance = fuzz_pdf(ray_d - sf.normal * (2.0 * wp.dot(ray_d, sf.normal)), sf.roughness, ldir)
+        gloss = metal * chance * power_heuristic(pdf, chance) / pdf
+    if diffuse + gloss <= 0.0:
+        return nothing
+    blocker = scene_hit(sc, point, ldir, T_MAX)
+    if blocker.kind != MISS:
+        return nothing
+    light = sc.env_light[row, col]
+    shine = light * gloss
+    if detour:
+        shine = cap(shine, sc.env_limit[0])
+    return wp.cw_mul(sf.colour, light * diffuse + shine)
+
+
 # ── Path tracing ─────────────────────────────────────────────────────────────
 
 @wp.func
@@ -481,30 +630,36 @@ def ray_colour(sc: Scene, table: wp.array2d(dtype=wp.uint32), origin: wp.vec3, d
     throughput = wp.vec3(1.0, 1.0, 1.0)
     prev_point = wp.vec3(origin)
     prev_pdf = float(1.0)
-    prev_specular = bool(True)  # camera ray: always include emission at full weight
+    kind = int(MIRROR)  # camera ray: always include emission at full weight
+    detour = bool(False)  # has it bounced off anything but a mirror or glass?
 
     for bounce in range(depth_limit):
         hit = scene_hit(sc, ray_o, ray_d, T_MAX)
         if hit.kind == MISS:
-            return colour + wp.cw_mul(throughput, background(ray_d))
+            return colour + wp.cw_mul(throughput, sky(sc, ray_d, kind, prev_pdf, detour))
 
         point = ray_o + ray_d * hit.t
         sf = surface_at(sc, hit, point, ray_d)
 
         if wp.max(sf.emission) > 0.0:
             weight = 1.0
-            if not prev_specular:
+            if kind == MATTE:
                 weight = emission_weight(sc, hit, point, prev_point, ray_d, prev_pdf)
             colour = colour + wp.cw_mul(throughput, sf.emission) * weight
             if hit.kind != TRIANGLE:  # spheres and planes only glow; triangles reflect light as well
                 return colour
 
         base = PAIR_BOUNCE_BASE + bounce * PAIRS_PER_BOUNCE
-        specular = sf.metalness >= 0.5 or sf.transmission >= 0.5
-        if not specular:
+        matte = wp.max(0.0, 1.0 - sf.transmission - sf.metalness)  # the chances of each branch in scatter()
+        metal = wp.min(sf.metalness, 1.0 - sf.transmission)
+        if matte > 0.0 or (sc.env_on != 0 and metal > 0.0 and sf.roughness >= FUZZ_MIN):
             lu = sample_pair(table, s, base + PAIR_LIGHT, seed)
-            light = direct_light(sc, point, sf, lu[0], lu[1])
-            colour = colour + wp.cw_mul(throughput, light)
+            if matte > 0.0:
+                light = direct_light(sc, point, sf, lu[0], lu[1]) * matte
+                colour = colour + wp.cw_mul(throughput, light)
+            if sc.env_on != 0:
+                sunlight = env_direct(sc, point, ray_d, sf, matte, metal, lu[0], lu[1], detour)
+                colour = colour + wp.cw_mul(throughput, sunlight)
 
         r_mat = sample_pair(table, s, base + PAIR_MATERIAL, seed)
         su = sample_pair(table, s, base + PAIR_SCATTER, seed)
@@ -520,7 +675,9 @@ def ray_colour(sc: Scene, table: wp.array2d(dtype=wp.uint32), origin: wp.vec3, d
             throughput = throughput / keep
         prev_point = point
         prev_pdf = out.pdf
-        prev_specular = specular
+        kind = out.kind
+        if kind != MIRROR:
+            detour = True
         ray_o = point
         ray_d = wp.normalize(out.direction)
     return colour
@@ -560,6 +717,7 @@ class Gpu:
         arrays.n_planes = backend.n_planes
         arrays.n_spheres = backend.n_spheres
         arrays.n_tri_lights = backend.n_tri_lights
+        arrays.env_on = int(scene["env_on"])
 
         # Three corners per triangle, in order, so Warp's face index is our triangle index
         corners = np.stack([scene[f"tri_v{k}"] for k in range(3)], axis=1).reshape(-1, 3)

@@ -3,7 +3,8 @@
     python tests/compare_backends.py
 
 Renders a small scene that uses every feature (textures, smooth normals, metal, glass,
-sphere and triangle lights) with each installed backend and compares the results.
+sphere and triangle lights) with each installed backend and compares the results. Then once
+more with an HDRI background that has a small, bright sun.
 Without an NVIDIA card, Warp is run on the CPU so its code is still checked.
 Run this after changing the tracing code in any backend.
 """
@@ -15,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from raytracer import objects, scene as scene_io
+from raytracer import environment, objects, scene as scene_io
 from raytracer.backends import BACKENDS, _has_nvidia_driver
 from raytracer.backends.base import BackendUnavailable
 from raytracer.camera import make_camera
@@ -90,6 +91,15 @@ def make_world():
     ])
 
 
+def make_sky():
+    """A small HDRI: a gradient with a coloured patch and a tiny sun."""
+    y, x = np.mgrid[0:64, 0:128] / 64.0
+    sky = np.stack([0.3 + 0.3 * y, 0.5 + 0.1 * np.sin(np.pi * x), 0.9 - 0.4 * y], -1).astype(np.float32)
+    sky[28:34, 10:30] = (0.2, 3, 1)
+    sky[14, 90] = (900, 800, 600)
+    return environment.prepare(sky, rotate=-30, strength=0.8)
+
+
 def render_views(name, scene):
     module, label, _ = BACKENDS[name]
     impl = importlib.import_module(f"raytracer.backends.{module}").BackendImpl
@@ -107,12 +117,9 @@ def render_views(name, scene):
     return label, np.stack(images)
 
 
-def main():
-    Config.img_width = Config.img_height = SIZE
-    Config.viewport_width = Config.viewport_height
-    Config.antialising_samples = SAMPLES
-    scene = scene_io.build(make_world())
-
+def compare(title, scene):
+    """Render the scene with every backend. Returns 0 = all the same, 1 = different, 2 = can't tell."""
+    print(f"\n{title}")
     results = []
     for name, (_, label, _) in BACKENDS.items():
         start = time.perf_counter()
@@ -138,6 +145,14 @@ def main():
         elif not passed:
             print(f"FAIL  {label}: invalid pixels")
     return 0 if ok else 1
+
+
+def main():
+    Config.img_width = Config.img_height = SIZE
+    Config.viewport_width = Config.viewport_height
+    Config.antialising_samples = SAMPLES
+    scene = scene_io.build(make_world())
+    return max(compare("Lamps and the plain sky", scene), compare("HDRI background", {**scene, **make_sky()}))
 
 
 if __name__ == "__main__":

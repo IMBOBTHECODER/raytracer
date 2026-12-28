@@ -64,9 +64,10 @@ Taichi has no wheels for Python 3.14+. FBX/GLB need the native Assimp library as
 | `native/common.h` | Thread pool and error handling |
 | `tests/check_native.py` | Compares the C++ BVH and ray search with the Python ones |
 | `tests/compare_backends.py` | Renders one scene on every backend and compares the images |
+| `raytracer/environment.py` | Reads an HDRI and prepares the `env_*` arrays, including the tables for aiming light rays |
 | `raytracer/layout.py` | `Placed` (a mesh with its own scale, translate, rotate) and layout files (JSON) |
 | `raytracer/postprocess.py` | Tone map, bloom, file output |
-| `assets/background.hdr` | HDR environment map (not used yet) |
+| `assets/background.hdr` | An HDRI, for `--hdri` |
 
 ## Architecture
 
@@ -91,7 +92,7 @@ Plain Python values a Taichi kernel reads are frozen when it compiles. Values th
 3. **`ray_colour()`** — iterative MIS path tracer (loop up to `depth_limit`):
    - `scene_hit()` checks BVH triangles → planes → spheres
    - **NEE** (Next Event Estimation): for diffuse surfaces, samples every emissive sphere, plus one emissive triangle picked at random
-   - **MIS** (Multiple Importance Sampling): `power_heuristic()` balances NEE and BRDF contributions; `prev_specular` flag ensures camera rays and mirror/glass bounces always include emission at full weight
+   - **MIS** (Multiple Importance Sampling): `power_heuristic()` balances NEE and BRDF contributions; `kind` (how the path bounced last: `MATTE`, `FUZZY` or `MIRROR`) makes sure rays that NEE has no counterpart for include emission at full weight
 4. **Post-processing** (`postprocess.save()`) — ACES filmic tone map (`tone_map()`), then multi-scale bloom (`apply_effect()`)
 
 ### Sampling (`raytracer/sampling.py`)
@@ -104,12 +105,12 @@ Every random choice takes a 2D point from `sample_pair(sample, pair, pixel_seed)
 
 Two-strategy balance between **BRDF sampling** and **light sampling (NEE)**:
 
-- **NEE contribution** (per emissive sphere and for the picked triangle, diffuse surfaces only):
+- **NEE contribution** (per emissive sphere and for the picked triangle, multiplied by `matte`, the chance that `scatter()` picks the diffuse branch):
   `w_light = power_heuristic(lpdf, brdf_pdf_for_light_dir)`
   `colour += throughput * w_light * diffuse_brdf * cos_t * emission / lpdf`
 
 - **BRDF contribution** (when BRDF ray hits an emitter):
-  `w_brdf = 1.0` if previous bounce was specular/glass or camera ray (no NEE counterpart)
+  `w_brdf = 1.0` if the previous bounce was metal, glass or the camera ray (no NEE counterpart)
   `w_brdf = power_heuristic(prev_brdf_pdf, sphere_light_pdf(obj_idx, ...))` if previous was diffuse
   Uses only the hit light's pdf — NOT the sum across all lights.
 
@@ -118,6 +119,17 @@ The triangle light pdf includes `1/n_tri_lights` because one is picked at random
 A triangle that glows still reflects light, so its path continues. Emissive spheres and planes end the path.
 
 `power_heuristic()` works on the ratio of the pdfs: squaring them overflows f32 for distant lights and gives NaN.
+
+### HDRI background (`raytracer/environment.py`)
+
+`scene.build()` and `load()` add empty `env_*` arrays; `render.py` and `preview.py` replace them with `environment.load()` / `prepare()`. Rotation and strength are baked into the arrays, so the backends don't know about them. The `.npz` cache leaves `env_*` out.
+
+- `sky()` returns the light for a ray that leaves the scene. `MIRROR` rays read the sharp `env_map`; the others read the small `env_light` with an MIS weight. Don't mix these: `env_pdf` belongs to the pixels of `env_light`, and blending those pixels would give white dots around the sun.
+- `env_direct()` is the NEE part: it picks a pixel from `env_row_cdf`/`env_col_cdf`. Unlike lamps, it also covers blurry metal (`FUZZY`, roughness from `FUZZ_MIN`), using `fuzz_pdf()`.
+- `env_pdf` is 0 for pixels darker than average (MIS compensation). Those are found by BRDF rays at full weight.
+- `detour` is true after any matte or fuzzy bounce. Sunlight that then arrives through a mirror or glass can't be aimed at, so it is capped at `env_limit`. This loses some light on purpose, to avoid white dots.
+
+To check the maths, set `env_pdf` to zeros: that turns NEE off, and the average must stay the same.
 
 ### Material System (PBR, per triangle)
 
@@ -143,6 +155,7 @@ A scene is a dict of NumPy arrays. Taichi uploads them to fields of the same nam
 - **Triangles**: `tri_v0/v1/v2`, `tri_colour`, `tri_roughness`, `tri_metalness`, `tri_transmission`, `tri_emission`, `tri_normal`, `tri_n0/n1/n2`, `tri_has_smooth`, `tri_uv0/uv1/uv2`, `tri_tex_id`, `tri_glass_side`
 - **Texture atlas**: `tex_atlas[tex_id, y, x]` — all textures resized to `TEX_SIZE×TEX_SIZE` (1024 px), bilinear sampled
 - **BVH**: `bvh_bbox_min/max`, `bvh_left/right`, `bvh_tri_start/end`, `bvh_tri_indices` — iterative stack traversal with early-out (`BVH_STACK_SIZE = 64`)
+- **HDRI**: `env_on`, `env_map`, `env_light`, `env_pdf`, `env_row_cdf`, `env_col_cdf`, `env_limit`
 - **Planes/Spheres**: flat arrays, iterated linearly; in Taichi `n_planes`/`n_spheres` are Python-scope integers captured at kernel compile time
 
 ### BVH (`raytracer/bvh.py`)

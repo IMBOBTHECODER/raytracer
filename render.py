@@ -4,7 +4,7 @@ import os
 import time
 import numpy as np
 
-from raytracer import layout, objects
+from raytracer import environment, layout, objects
 from raytracer import scene as scene_io
 from raytracer.backends import CHOICES, Renderer
 from raytracer.config import Config
@@ -29,7 +29,15 @@ if __name__ == "__main__":
                         help="Add another model at X Y Z. Can be used several times. "
                              "SCALE is the same as --scale if left out; TURN is in degrees")
     parser.add_argument("--models",    type=str,   default=None, metavar="FOLDER",
-                        help="Folder to look in for the models named in a layout file")
+                        help="Folder to look in for the models and HDRI named in a layout file")
+    parser.add_argument("--hdri",      type=str,   default=None, metavar="FILE",
+                        help="360 degree photo (.hdr) that surrounds and lights the scene")
+    parser.add_argument("--hdri-rotate", type=float, default=None, metavar="DEGREES",
+                        help="Turn the HDRI, to move the sun")
+    parser.add_argument("--hdri-strength", type=float, default=None, metavar="S",
+                        help="Brightness of the HDRI. 1 = as photographed")
+    parser.add_argument("--floor", action=argparse.BooleanOptionalAction, default=None,
+                        help="Show the checkerboard floor (default), or leave it out with --no-floor")
     parser.add_argument("--output",    type=str,   default="img/render",
                         help="Base path for output files")
     parser.add_argument("--lookfrom",  type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
@@ -71,9 +79,17 @@ if __name__ == "__main__":
         parser.error("--add needs FILE X Y Z, then optionally SCALE and TURN")
 
     t_start = time.perf_counter()
-    placed, saved_from, saved_at = [], None, None
+    placed, saved = [], dict.fromkeys(layout.SETTINGS)
     if args.model.lower().endswith(".json"):
-        placed, saved_from, saved_at = layout.load(args.model, args.models)
+        placed, saved = layout.load(args.model, args.models)
+    # An option on the command line wins from the layout file
+    choose = lambda *options: next((o for o in options if o is not None), None)
+    hdri = choose(args.hdri, saved["hdri"])
+    if hdri:  # first, so a wrong path shows up before the slow part
+        sky = environment.load(hdri, choose(args.hdri_rotate, saved["hdri_rotate"], 0.0),
+                               choose(args.hdri_strength, saved["hdri_strength"], 1.0))
+    elif args.hdri_rotate is not None or args.hdri_strength is not None:
+        parser.error("--hdri-rotate and --hdri-strength need --hdri FILE")
 
     if args.bvh and os.path.exists(args.bvh):
         # Fast path — load pre-built scene from disk
@@ -115,11 +131,15 @@ if __name__ == "__main__":
         if args.bvh:
             scene_io.save(scene, args.bvh)
 
+    if hdri:
+        scene.update(sky)
+    if not choose(args.floor, saved["floor"], True):
+        scene["n_planes"] = np.array(0)
+
     print(f"[Setup] Done in {time.perf_counter() - t_start:.1f}s")
 
     # Build list of (lookfrom, lookat) pairs to render
-    choose = lambda *options: np.array(next(o for o in options if o is not None), dtype=np.float32)
-    lookat = choose(args.lookat, saved_at, Config.lookat)
+    lookat = np.array(choose(args.lookat, saved["lookat"], Config.lookat), dtype=np.float32)
 
     if args.views:
         camera_list = []
@@ -129,7 +149,7 @@ if __name__ == "__main__":
                 raise ValueError(f"--views entry must be 3 floats, got: {v!r}")
             camera_list.append(np.array(vals, dtype=np.float32))
     else:
-        lookfrom = choose(args.lookfrom, saved_from, Config.lookfrom)
+        lookfrom = np.array(choose(args.lookfrom, saved["lookfrom"], Config.lookfrom), dtype=np.float32)
         camera_list = [lookfrom]
 
     renderer = Renderer(scene, args.backend)

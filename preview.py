@@ -16,7 +16,7 @@ import time
 import cv2
 import numpy as np
 
-from raytracer import layout, objects, scene as scene_io
+from raytracer import environment, layout, objects, scene as scene_io
 from raytracer.backends import CHOICES, Renderer
 from raytracer.camera import make_camera
 from raytracer.config import Config
@@ -27,11 +27,13 @@ WINDOW_HEIGHT  = 720
 SAMPLE_STEPS   = [1, 4, 16, 64]   # samples per pixel: first while moving, then standing still
 QUICK_REBUILD  = 0.08             # seconds; slower scenes show only the outline until the object stops
 REBUILD_DELAY  = 0.25
-FLOOR          = -1.0             # height of the checkerboard that render.py always adds
+FLOOR          = -1.0             # height of the checkerboard that render.py adds
+HDRI_WIDTH     = 2048             # pixels; plenty for this small picture, and quick to turn
 TITLE = "Preview"
 CAMERA_HELP = ["CAMERA", "W A S D  move", "Q E  down / up", "left drag  look around", "+ -  speed", "R  back to start"]
 OBJECT_HELP = ["OBJECT", "right drag  slide it", "Tab  select the next one", "I K J L  move", "U O  down / up",
                "Z X  turn", "C V  smaller / bigger", "  (with Shift: half / double)", "G  drop onto what is below"]
+SCENE_HELP  = ["SCENE", "[ ]  turn the HDRI", ", .  HDRI darker / brighter", "F  floor on / off"]
 END_HELP    = ["Enter  save and close", "Esc  close without saving"]
 ENTER, ESCAPE, TAB = (10, 13), 27, 9
 
@@ -113,9 +115,16 @@ def closest_hit(obj, origin, direction):
 
 class Preview:
 
-    def __init__(self, placed, lookfrom, lookat, backend="auto"):
+    def __init__(self, placed, settings, backend="auto"):
+        """settings: see layout.SETTINGS. lookfrom and lookat must be given."""
         self.objects = placed
-        self.camera = FlyCamera(lookfrom, lookat)
+        self.camera = FlyCamera(settings["lookfrom"], settings["lookat"])
+        self.hdri = settings["hdri"]
+        self.hdri_rotate = settings["hdri_rotate"] or 0.0
+        self.hdri_strength = 1.0 if settings["hdri_strength"] is None else settings["hdri_strength"]
+        self.floor = settings["floor"] is not False
+        self.photo = environment.read(self.hdri) if self.hdri else None
+        self.moved = True         # objects moved since the scene was built
         self.backend_name = backend
         self.renderer = self.scene = None
         self.selected = None      # index in objects
@@ -132,11 +141,16 @@ class Preview:
     # ── Scene ────────────────────────────────────────────────────────────────
 
     def rebuild(self, quiet=True):
-        """Put the objects where they are now into the scene and restart the backend."""
+        """Bring the scene up to date and restart the backend."""
         start = time.perf_counter()
         world = objects.World([objects.Plane(np.array([0.0, FLOOR, 0.0]), np.array([0.0, 1.0, 0.0])), *self.objects])
         with contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext():
-            self.scene = scene_io.build(world, self.scene["tex_atlas"] if self.scene else None)
+            if self.moved:
+                self.scene = scene_io.build(world, self.scene["tex_atlas"] if self.scene else None)
+                self.moved = False
+            if self.hdri:
+                self.scene.update(environment.prepare(self.photo, self.hdri_rotate, self.hdri_strength, HDRI_WIDTH))
+            self.scene["n_planes"] = np.array(int(self.floor))
             if self.renderer:
                 self.renderer.close()
             # C++ first: it starts at once, and is quick enough at this size
@@ -147,6 +161,10 @@ class Preview:
         self.changed = True
 
     def object_moved(self):
+        self.moved = True
+        self.rebuild_soon()
+
+    def rebuild_soon(self):
         quick = self.rebuild_time < QUICK_REBUILD
         self.rebuild_at = time.perf_counter() + (0 if quick else REBUILD_DELAY)
         self.redraw = True
@@ -244,8 +262,9 @@ class Preview:
         top = np.array([(low[0] + high[0]) / 2, high[1], (low[2] + high[2]) / 2])
         others = [other for other in self.objects if other is not obj]
         below = min([closest_hit(other, top, np.array([0.0, -1.0, 0.0])) for other in others], default=math.inf)
-        ground = max(top[1] - below, FLOOR)
-        obj.translate[1] += ground - low[1]
+        ground = max(top[1] - below, FLOOR if self.floor else -math.inf)
+        if math.isfinite(ground):
+            obj.translate[1] += ground - low[1]
 
     def object_key(self, letter):
         obj = self.objects[self.selected]
@@ -266,6 +285,19 @@ class Preview:
             return
         self.object_moved()
 
+    def scene_key(self, key):
+        """Handle a key for the floor or the HDRI. Returns True if it was one."""
+        if key == "f":
+            self.floor = not self.floor
+        elif self.hdri and key in "[]":
+            self.hdri_rotate = (self.hdri_rotate + (5 if key == "[" else -5)) % 360
+        elif self.hdri and key in ",.":
+            self.hdri_strength *= 1.1 if key == "." else 1 / 1.1
+        else:
+            return False
+        self.rebuild_soon()
+        return True
+
     def on_key(self, code):
         if code < 0:
             return
@@ -282,6 +314,8 @@ class Preview:
         elif self.camera.key(chr(code).lower()):
             self.camera.apply()
             self.changed = True
+        elif self.scene_key(chr(code).lower()):
+            pass
         elif self.selected is not None:
             self.object_key(chr(code))
 
@@ -303,8 +337,10 @@ class Preview:
         hdr, samples = self.last
         picture = (tone_map(np.nan_to_num(hdr))[..., ::-1] * 255).astype(np.uint8)
         picture = cv2.resize(picture, (self.window_width, WINDOW_HEIGHT), interpolation=cv2.INTER_LINEAR)
-        lines = [*CAMERA_HELP, "", *OBJECT_HELP, "", *END_HELP, "",
+        lines = [*CAMERA_HELP, "", *OBJECT_HELP, "", *SCENE_HELP, "", *END_HELP, "",
                  "camera " + " ".join(f"{x:.2f}" for x in self.camera.position) + f"   {samples} samples"]
+        if self.hdri:
+            lines.append(f"HDRI turned {self.hdri_rotate:.0f}, strength {self.hdri_strength:.2f}")
         if self.selected is not None:
             obj = self.objects[self.selected]
             corners = obj.corners()
@@ -355,6 +391,13 @@ class Preview:
         return self.result == "save"
 
 
+    def settings(self):
+        """What to write into the layout file."""
+        hdri = dict(hdri=self.hdri, hdri_rotate=round(self.hdri_rotate, 2),
+                    hdri_strength=round(self.hdri_strength, 4)) if self.hdri else {}
+        return dict(lookfrom=self.camera.position, lookat=self.camera.lookat, floor=self.floor, **hdri)
+
+
 def view_of(placed):
     """A camera position from which all objects are in view."""
     corners = np.concatenate([obj.corners() for obj in placed])
@@ -383,6 +426,8 @@ def main():
                              "its own size, and others far too big or small next to it are adjusted")
     parser.add_argument("--resolution", type=int, nargs=2, default=None, metavar=("WIDTH", "HEIGHT"),
                         help="Size of the final image; only its shape matters here")
+    parser.add_argument("--hdri", default=None, metavar="FILE",
+                        help="360 degree photo (.hdr) that surrounds and lights the scene")
     parser.add_argument("--backend", choices=list(CHOICES), default="auto")
     args = parser.parse_args()
     if args.resolution and min(args.resolution) < 1:
@@ -395,30 +440,31 @@ def main():
         raise SystemExit("The preview needs a screen, so it doesn't work on Kaggle or Colab. "
                          "Run it on your own computer and take the layout file there.")
 
-    placed, lookfrom, lookat, save_to = [], None, None, args.save
+    placed, settings, save_to = [], dict.fromkeys(layout.SETTINGS), args.save
     for file in args.files:
         if file.lower().endswith(".json"):
-            more, view_from, view_at = layout.load(file)
+            more, saved = layout.load(file)
             placed += more
             save_to = save_to or file
-            if view_from and view_at:
-                lookfrom, lookat = view_from, view_at
+            settings.update({name: value for name, value in saved.items() if value is not None})
         else:
             placed.append(layout.Placed(file, scale=args.scale or 1.0))
             if args.scale is None and len(placed) > 1:
                 fit(placed[-1], placed[0])
     save_to = save_to or "scene.json"
-    if lookfrom is None:
-        lookfrom, lookat = view_of(placed)
+    if args.hdri:
+        settings["hdri"] = args.hdri
+    if settings["lookfrom"] is None or settings["lookat"] is None:
+        settings["lookfrom"], settings["lookat"] = view_of(placed)
 
     width, height = args.resolution or (Config.img_width, Config.img_height)
     Config.img_height = PREVIEW_HEIGHT
     Config.img_width = max(1, round(PREVIEW_HEIGHT * width / height))
     Config.viewport_width = Config.viewport_height * Config.img_width / Config.img_height
     Config.antialising_samples = SAMPLE_STEPS[-1]
-    window = Preview(placed, lookfrom, lookat, args.backend)
+    window = Preview(placed, settings, args.backend)
     if window.run():
-        layout.save(save_to, placed, window.camera.position, window.camera.lookat)
+        layout.save(save_to, placed, **window.settings())
         print(f'[Preview] Now render it:  python render.py "{save_to}" --samples 128')
     else:
         print("[Preview] Closed without saving")
