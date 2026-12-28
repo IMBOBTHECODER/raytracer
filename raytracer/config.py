@@ -3,8 +3,8 @@ from dataclasses import dataclass
 
 @dataclass
 class Config:
-    img_width = 1024
-    img_height = 1024
+    img_width = 1920
+    img_height = 1080
     aspect_ratio = img_width / img_height
 
     lookfrom = np.array([20.0, 8.0, 32.0], dtype=np.float32)  # camera position
@@ -31,8 +31,8 @@ class Config:
     # 10 standard
     depth_limit = 10 # maximum recursion depth for ray bounces (to prevent infinite recursion)
 
-    save_path = "img/render_final.png"
-    hdr_save_path = "hdr/render_final.npy"
+    save_path = "img/render.png"
+    hdr_save_path = "hdr/render.npy"
 
     aperture = 0.01  # aperture size for depth of field (0 = pinhole camera, larger  = more blur)
     focus_dist = np.linalg.norm(lookfrom - lookat) # distance from camera to the plane in focus (used for depth of field calculations)
