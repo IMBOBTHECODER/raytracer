@@ -6,63 +6,99 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # Main renderer — takes a model file and CLI flags
-python render_working.py models/bugatti.obj --scale 0.1 --samples 128
+python render.py models/bugatti.obj --scale 0.1 --samples 128
 
 # Skip BVH rebuild by caching to disk
-python render_working.py models/bugatti.obj --bvh scene.npz
+python render.py models/bugatti.obj --bvh scene.npz
 
 # Multiple camera views in one pass (BVH built once)
-python render_working.py models/bugatti.obj --views "5 2 8" "10 3 0"
+python render.py models/bugatti.obj --views "5 2 8" "10 3 0"
+
+# Force one backend (default: auto = Warp, then Taichi, then CPU)
+python render.py models/bugatti.obj --backend cpu
+
+# Check that all backends draw the same picture
+python tests/compare_backends.py
 ```
 
-Output is saved to `img/render_final.png` and `hdr/render_final.npy` (raw HDR float32).
+Output is saved to `img/render.png` and `img/render.npy` (raw HDR float32); change the base path with `--output`.
 
 ## Dependencies
 
 ```bash
-pip install numpy opencv-python taichi pyassimp
-# Optional for .glb/.gltf embedded textures:
-pip install pygltflib
-# Optional for .blend files:
-# Blender must be installed and on PATH
+pip install -r requirements.txt
+pip install warp-lang   # NVIDIA GPUs only
 ```
+
+Taichi has no wheels for Python 3.14+. FBX/GLB need the native Assimp library as well as `pyassimp`; `.blend` needs Blender on PATH.
 
 ## File Map
 
 | File | Role |
 |------|------|
-| `render_working.py` | CLI entrypoint — parses args, builds scene, calls `renderer.run()` |
-| `renderer.py` | GPU kernel, MIS path tracer, BVH traversal, post-processing |
-| `mesh.py` | CPU-side mesh loading (OBJ/FBX/GLB/BLEND), SAH BVH build, Triangle |
-| `objects.py` | `Plane`, `Sphere`, `World` scene container |
-| `config.py` | `Config` dataclass — resolution, camera, spp, paths |
+| `render.py` | CLI entrypoint — parses args, builds or loads the scene, renders each view |
+| `raytracer/config.py` | `Config` dataclass — resolution, camera, spp, paths |
+| `raytracer/objects.py` | `Plane`, `Sphere`, `World` scene container |
+| `raytracer/mesh.py` | Mesh loading (OBJ/FBX/GLB/BLEND) into per-triangle arrays (`Mesh.tris`) |
+| `raytracer/bvh.py` | `build_bvh()` — SAH BVH builder |
+| `raytracer/scene.py` | Flattens a `World` into a dict of NumPy arrays; `.npz` cache |
+| `raytracer/camera.py` | `make_camera()` — viewport from the current `Config` |
+| `raytracer/sampling.py` | Sobol table, per-pixel seeds, sample numbering (`PAIR_*`) |
+| `raytracer/backends/__init__.py` | `Renderer` — picks a backend, falls back on failure |
+| `raytracer/backends/base.py` | `Backend` base class — shared settings, sample tables, render loop |
+| `raytracer/backends/warp_gpu.py` | Warp backend (NVIDIA), uses `wp.Mesh` for the BVH |
+| `raytracer/backends/taichi_gpu.py` | Taichi backend (any GPU) |
+| `raytracer/backends/numba_cpu.py` | Numba backend (CPU) |
+| `tests/compare_backends.py` | Renders one scene on every backend and compares the images |
+| `raytracer/postprocess.py` | Tone map, bloom, file output |
+| `assets/background.hdr` | HDR environment map (not used yet) |
+| `web/dashboard.html` | Static dashboard mock-up (not wired up) |
+| `legacy/cpu_renderer_v1.py` | Original standalone CPU renderer, reference only |
 
 ## Architecture
 
+### Backends
+
+`Renderer("auto")` tries `warp` → `taichi` → `cpu`. It moves on if a backend is missing, raises, or returns over 1% NaN/inf pixels. Backend modules are imported lazily so a missing dependency only disables its own backend.
+
+Each module defines `BackendImpl(Backend)` with `check()` (raise `BackendUnavailable` if there is no hardware), `setup()`, `begin(camera)`, `step(i)`, `image()` and `close()`. `Backend` supplies the settings, light counts, `sobol_table`, `pixel_seeds` and the `render()` loop. To add a backend, write the module and add it to `BACKENDS` and `CHOICES`.
+
+**The tracing code exists three times and must stay in step**: same sample dimensions, constants and order of operations. After changing one, port it and run `tests/compare_backends.py`; without an NVIDIA card it runs the Warp code on the CPU.
+
+Plain Python values a Taichi kernel reads are frozen when it compiles. Values that change between views (the camera) must be kernel arguments.
+
 ### Rendering Pipeline
 
-1. **Scene build** (`renderer.build()`) — collects triangles from SAH `BVHNode` trees, flattens into a single GPU BVH via `_build_flat_bvh()`, uploads all geometry to Taichi fields
-2. **`render()` kernel** — `@ti.kernel` over all pixels; each pixel fires `antialising_samples` rays with stratified jitter (grid when spp is a perfect square)
+1. **Scene build** (`scene.build()`) — joins the `Mesh.tris` arrays, builds the SAH BVH via `build_bvh()`, returns NumPy arrays
+2. **Render** — Warp and Taichi: `render_sample()` kernel once per sample over all pixels, kept short to avoid the Windows GPU watchdog. Numba: `render_band()` over 16-row bands with `prange`. Samples come from `sample_pair()` (see Sampling)
 3. **`ray_colour()`** — iterative MIS path tracer (loop up to `depth_limit`):
-   - `scene_hit()` dispatches to BVH triangles → planes → spheres
-   - **NEE** (Next Event Estimation): for diffuse surfaces, samples every emissive sphere directly
+   - `scene_hit()` checks BVH triangles → planes → spheres
+   - **NEE** (Next Event Estimation): for diffuse surfaces, samples every emissive sphere, plus one emissive triangle picked at random
    - **MIS** (Multiple Importance Sampling): `power_heuristic()` balances NEE and BRDF contributions; `prev_specular` flag ensures camera rays and mirror/glass bounces always include emission at full weight
-4. **Post-processing** (`apply_effect()`) — multi-scale bloom with cool/blue tint, ACES filmic tone map (`_tone_map_np()`)
+4. **Post-processing** (`postprocess.save()`) — ACES filmic tone map (`tone_map()`), then multi-scale bloom (`apply_effect()`)
+
+### Sampling (`raytracer/sampling.py`)
+
+Every random choice takes a 2D point from `sample_pair(sample, pair, pixel_seed)`; the `PAIR_*` constants number the choices. The function exists in each backend with identical bit operations: it shuffles the sample order, then Owen-scrambles both values, using a hash of the pixel seed and the pair. The scramble only works on **bit-reversed** numbers, so `sobol_table()` stores them reversed and `to_unit()` reverses them back. Never use one pair for two different choices: that links them and biases the picture.
 
 ### MIS Implementation
 
 Two-strategy balance between **BRDF sampling** and **light sampling (NEE)**:
 
-- **NEE contribution** (per emissive sphere, diffuse surfaces only):
+- **NEE contribution** (per emissive sphere and for the picked triangle, diffuse surfaces only):
   `w_light = power_heuristic(lpdf, brdf_pdf_for_light_dir)`
   `colour += throughput * w_light * diffuse_brdf * cos_t * emission / lpdf`
 
-- **BRDF contribution** (when BRDF ray hits a sphere emitter):
+- **BRDF contribution** (when BRDF ray hits an emitter):
   `w_brdf = 1.0` if previous bounce was specular/glass or camera ray (no NEE counterpart)
   `w_brdf = power_heuristic(prev_brdf_pdf, sphere_light_pdf(obj_idx, ...))` if previous was diffuse
-  Uses only the hit sphere's pdf — NOT the sum across all lights.
+  Uses only the hit light's pdf — NOT the sum across all lights.
 
-Triangle emitters have no NEE, so BRDF always contributes them at full weight.
+The triangle light pdf includes `1/n_tri_lights` because one is picked at random. Never loop over the triangle lights: a glow texture can turn a whole model into thousands of them.
+
+A triangle that glows still reflects light, so its path continues. Emissive spheres and planes end the path.
+
+`power_heuristic()` works on the ratio of the pdfs: squaring them overflows f32 for distant lights and gives NaN.
 
 ### Material System (PBR, per triangle)
 
@@ -77,18 +113,24 @@ Materials are float fields set per face during BVH build:
 
 `scatter()` chooses branch by `r < transmission` → glass, then `r < transmission + metalness` → metal, else diffuse.
 
-### GPU Data Layout (`renderer.py`)
+FBX/GLB materials are read in `mesh._map_material()`. Go through `_properties()`, because pyassimp's own `items()` drops the texture type. Metalness maps are not supported, so parts that use one get `metalness = 0`.
 
-All geometry lives in global Taichi fields allocated in `build()` or `load_scene()`:
+**Glass:** `scene._add_glass_sides()` fills `tri_glass_side`: `1`/`-1` for closed solids (normal points out/in), `0` for single sheets such as car windows, which light passes straight through. It is recomputed on load, not saved in the cache. The shading normal is flipped to face the ray, so it can't tell entering from leaving; use `glass_eta` (Warp: `Surface.glass_eta`), which is based on the unflipped triangle normal.
 
-- **Triangles**: `tri_v0/v1/v2`, `tri_colour`, `tri_roughness`, `tri_metalness`, `tri_transmission`, `tri_emission`, `tri_normal`, `tri_n0/n1/n2`, `tri_has_smooth`, `tri_uv0/uv1/uv2`, `tri_tex_id`
-- **Texture atlas**: `tex_atlas[tex_id, y, x]` — all textures resized to `TEX_SIZE×TEX_SIZE` (512 px), bilinear sampled
+### Scene Data Layout (`raytracer/scene.py`)
+
+A scene is a dict of NumPy arrays. Taichi uploads them to fields of the same name, Warp to a `Scene` struct with the same names, and Numba groups them into namedtuples:
+
+- **Triangles**: `tri_v0/v1/v2`, `tri_colour`, `tri_roughness`, `tri_metalness`, `tri_transmission`, `tri_emission`, `tri_normal`, `tri_n0/n1/n2`, `tri_has_smooth`, `tri_uv0/uv1/uv2`, `tri_tex_id`, `tri_glass_side`
+- **Texture atlas**: `tex_atlas[tex_id, y, x]` — all textures resized to `TEX_SIZE×TEX_SIZE` (1024 px), bilinear sampled
 - **BVH**: `bvh_bbox_min/max`, `bvh_left/right`, `bvh_tri_start/end`, `bvh_tri_indices` — iterative stack traversal with early-out (`BVH_STACK_SIZE = 64`)
-- **Planes/Spheres**: flat arrays, iterated linearly; `n_planes`/`n_spheres` are Python-scope integers captured at kernel compile time
+- **Planes/Spheres**: flat arrays, iterated linearly; in Taichi `n_planes`/`n_spheres` are Python-scope integers captured at kernel compile time
 
-### CPU BVH (`mesh.py`)
+### BVH (`raytracer/bvh.py`)
 
-`BVHNode` uses full **SAH** (Surface Area Heuristic) — evaluates all split positions on all 3 axes, picks the one minimising `(sa_left * count_left + sa_right * count_right) / sa_parent`. Falls back to leaf if SAH cost ≥ linear scan. `BVHNode.build_parallel()` splits faces by longest centroid axis, builds sub-trees in parallel via `mp.Pool`, then joins under a single root. The entire tree is then re-flattened by `_build_flat_bvh()` in `renderer.py` for GPU upload.
+`build_bvh()` builds one binary tree with the **SAH** (Surface Area Heuristic): it tries every split position on all 3 axes and takes the one minimising `area_left * count_left + area_right * count_right`. All boxes on a tree level are split together in NumPy, so there are no worker processes. A box with at most `MAX_LEAF` triangles becomes a leaf when splitting would not pay off (`TRAVERSE_COST`). Below `MAX_SAH_DEPTH` it halves instead, so depth fits the 64-entry ray stack in the backends.
+
+`scene.build()` stores the triangles in leaf order, so `bvh_tri_indices` is just `0..n-1`. Taichi and Numba traverse this tree; Warp builds its own SAH tree from the same triangles.
 
 ### Camera
 
@@ -96,4 +138,4 @@ Defined in `Config`: `lookfrom`, `lookat`, `vup`, `focal_length`, `viewport_heig
 
 ### Post-processing (`apply_effect()`)
 
-Multi-scale bloom: three Gaussian blurs (51, 101, 251 px) on pixels above 0.6 threshold, blended `0.3/0.4/0.6`, scaled by `0.7`, tinted **cool/blue** `[0.8, 0.9, 1.2]`. Added to linear image before ACES tone map.
+Multi-scale bloom: three Gaussian blurs (51, 101, 251 px) on pixels above 0.6 threshold, blended `0.3/0.4/0.6`, scaled by `0.7`, tinted **cool/blue** `[0.8, 0.9, 1.2]`. Applied after the ACES tone map.

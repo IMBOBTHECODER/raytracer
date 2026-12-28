@@ -1,5 +1,10 @@
-taichi
+# NVIDIA GPUs: also run  pip install warp-lang  (large, so not installed by default)
+
+# Other GPUs. No builds for Python 3.14+ yet
+taichi; python_version < "3.14"
+# CPU
+numba
 numpy
 opencv-python
+# FBX / GLB models (also needs the Assimp library)
 pyassimp
-pygltflib

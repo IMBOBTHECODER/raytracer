@@ -28,7 +28,7 @@ class Config:
     # 5-10 samples (development), 50-100 samples (final)
     antialising_samples = 128 # number of rays to shoot per pixel for anti-aliasing
 
-    # 8 standard
+    # 10 standard
     depth_limit = 10 # maximum recursion depth for ray bounces (to prevent infinite recursion)
 
     save_path = "img/render_final.png"
@@ -36,5 +36,3 @@ class Config:
 
     aperture = 0.01  # aperture size for depth of field (0 = pinhole camera, larger  = more blur)
     focus_dist = np.linalg.norm(lookfrom - lookat) # distance from camera to the plane in focus (used for depth of field calculations)
-
-    num_workers = 25  # number of worker processes; increase for more parallelism, decrease to save memory
